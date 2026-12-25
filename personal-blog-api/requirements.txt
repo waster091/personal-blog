@@ -1,0 +1,11 @@
+# -*- coding: utf-8 -*-
+# 博客后端依赖：用于在部署环境安装 API、数据库驱动和密码校验工具。
+
+# FastAPI 提供接口，Uvicorn 负责运行应用，Pydantic 校验请求数据。
+fastapi==0.168.4
+uvicorn==0.58.0
+pydantic==2.14.4
+
+# Psycopg 连接 PostgreSQL，pwdlib 使用 Argon2 校验管理员密码。
+psycopg[binary]==3.3.11
+pwdlib[argon2]==0.4.2

@@ -1,0 +1,216 @@
+<!-- 后台文章编辑页：读取文章和修改稿，手动保存，并提交首次发布或发布更新。 -->
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { RouterLink, useRoute } from 'vue-router'
+import PostEditor from '../components/PostEditor.vue'
+import { ElButton } from 'element-plus/es/components/button/index'
+import { useUnsavedChangesWarning } from '../composables/useUnsavedChangesWarning'
+
+type Draft = {
+    id: number
+    title: string
+    body: string
+    status: 'draft' | 'published'
+}
+
+const route = useRoute()
+const draft = ref<Draft | null>(null)
+// 保留数据库里最后一次确认的标题和正文，用来对照当前输入。
+const savedDraft = ref<Draft | null>(null)
+
+// 标题或正文和已保存的版本不同时，提示先保存。
+const hasUnsavedChanges = computed(() => {
+    if (!draft.value || !savedDraft.value) return false
+
+    return (
+        draft.value.title !== savedDraft.value.title ||
+        draft.value.body !== savedDraft.value.body
+    )
+})
+
+// 在页面初始化时注册离开提醒，保存成功后由计算属性解除提醒。
+useUnsavedChangesWarning(hasUnsavedChanges)
+
+const isLoading = ref(false)
+const message = ref('')
+
+// 按网址里的编号读取草稿，并区分未登录、草稿不存在和请求失败。
+async function loadDraft() {
+    isLoading.value = true
+    message.value = ''
+
+    try {
+        const postId = route.params.id
+        const response = await fetch(`/api/admin/posts/${postId}`)
+
+        if (response.status === 401) {
+            message.value = '请先登录管理员账号。'
+            return
+        }
+
+        if (response.status === 404) {
+            message.value = '没有找到这篇文章。'
+            return
+        }
+
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`)
+        }
+
+        // 把后端返回的 JSON 放进响应式变量，Vue 会更新表单。
+        draft.value = await response.json()
+        // 复制后端确认的数据，避免编辑表单时把对照版本一起改掉。
+        savedDraft.value = draft.value ? { ...draft.value } : null
+    } catch (error) {
+        message.value = '草稿加载失败，请检查网络请求。'
+        console.error(error)
+    } finally {
+        isLoading.value = false
+    }
+}
+
+// 页面打开时加载一次草稿。
+onMounted(loadDraft)
+// 记录保存进度和结果，和加载草稿时的提示分开。
+const isSaving = ref(false)
+const saveMessage = ref('')
+
+// 把编辑后的标题和正文保存到当前草稿。
+async function saveDraft() {
+    const currentDraft = draft.value
+    if (!currentDraft || isSaving.value || isPublishing.value || publishedPostId.value !== null) return
+
+    isSaving.value = true
+    saveMessage.value = ''
+    publishMessage.value = ''
+
+    try {
+        // 用已有草稿的编号发送 PUT 请求，更新同一篇文章。
+        const response = await fetch(`/api/admin/posts/${currentDraft.id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                title: currentDraft.title.trim(),
+                body: currentDraft.body,
+            }),
+        })
+
+        // 保存失败时保留表单里的修改，让你修正或重试。
+        if (response.status === 401) {
+            saveMessage.value = '登录已失效，请在新标签页重新登录后再保存。'
+            return
+        }
+
+        if (response.status === 404) {
+            saveMessage.value = '没有找到这篇文章。'
+            return
+        }
+
+        if (response.status === 422) {
+            saveMessage.value = '请输入有效的标题，最多 200 个字符。'
+            return
+        }
+
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`)
+        }
+
+        // 用后端确认保存的数据更新表单，例如显示去掉首尾空格后的标题。
+        draft.value = await response.json()
+        // 复制后端确认的数据，避免编辑表单时把对照版本一起改掉。
+        savedDraft.value = draft.value ? { ...draft.value } : null
+        saveMessage.value = currentDraft.status === 'published' ? '修改稿已保存。' : '草稿已保存。'
+    } catch (error) {
+        saveMessage.value = '未能确认保存结果，请检查网络请求后重试。'
+        console.error(error)
+    } finally {
+        isSaving.value = false
+    }
+}
+// 记录发布进度和结果，防止重复提交。
+const isPublishing = ref(false)
+const publishedPostId = ref<number | null>(null)
+const publishMessage = ref('')
+
+// 发布数据库里已保存的草稿，成功后记录公开文章编号。
+async function publishDraft() {
+    const currentDraft = draft.value
+    if (!currentDraft || hasUnsavedChanges.value || isSaving.value ||
+        isPublishing.value || publishedPostId.value !== null) return
+
+    isPublishing.value = true
+    saveMessage.value = ''
+    publishMessage.value = ''
+
+    try {
+        // 已发布文章应用修改稿，普通草稿走首次发布接口。
+        const action = currentDraft.status === 'published' ? 'publish-update' : 'publish'
+        const response = await fetch(`/api/admin/posts/${currentDraft.id}/${action}`, {
+            method: 'POST',
+        })
+
+        // 当前公开版没有待发布的修改，先编辑并保存一份修改稿。
+        if (response.status === 409) {
+            publishMessage.value = '还没有修改稿，请先修改内容并保存。'
+            return
+        }
+
+        if (response.status === 401) {
+            publishMessage.value = '登录已失效，请重新登录后再发布。'
+            return
+        }
+
+        if (response.status === 404) {
+            publishMessage.value = '当前文章无法发布，请回后台列表确认状态。'
+            return
+        }
+
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`)
+        }
+
+        publishedPostId.value = currentDraft.id
+        // 区分首次发布和发布更新的成功提示。
+        publishMessage.value = action === 'publish-update' ? '文章更新已发布。' : '文章已发布。'
+    } catch (error) {
+        publishMessage.value = '未能确认发布结果，请到后台列表查看文章状态。'
+        console.error(error)
+    } finally {
+        isPublishing.value = false
+    }
+}
+</script>
+
+<template>
+  <section class="container workspace">
+    <div class="workspace-bar">
+      <h1>{{ draft?.status === 'published' ? '编辑文章' : '编辑草稿' }}</h1>
+      <RouterLink class="text-link" to="/admin/login" target="_blank" rel="noopener">管理员登录</RouterLink>
+    </div>
+    <p v-if="isLoading" class="notice" role="status">正在加载文章…</p>
+    <p v-else-if="message" class="notice" role="status">{{ message }}</p>
+
+    <!-- 分开保存与发布操作。在有未保存修改时禁用发布。 -->
+    <form v-else-if="draft" @submit.prevent="saveDraft">
+      <fieldset :disabled="isSaving || isPublishing || publishedPostId !== null">
+        <div v-if="publishedPostId === null" class="editor-actions">
+          <span v-if="hasUnsavedChanges">有未保存的修改</span>
+          <ElButton native-type="submit" :loading="isSaving" :disabled="isPublishing">
+            {{ draft.status === 'published' ? '保存修改稿' : '保存草稿' }}
+          </ElButton>
+          <ElButton type="primary" :loading="isPublishing" :disabled="hasUnsavedChanges || isSaving"
+            @click="publishDraft">
+            {{ draft.status === 'published' ? '发布更新' : '发布' }}
+          </ElButton>
+        </div>
+        <p v-if="publishMessage || saveMessage" role="status">{{ publishMessage || saveMessage }}</p>
+        <RouterLink v-if="publishedPostId !== null" class="back-link" :to="`/post/${publishedPostId}`">
+          查看已发布文章 →
+        </RouterLink>
+        <!-- 再次编辑时清除上一次提交的结果。 -->
+        <PostEditor v-model:title="draft.title" v-model:body="draft.body"
+          @input="saveMessage = ''; publishMessage = ''" />
+      </fieldset>
+    </form>
+  </section>
+</template>

@@ -1,0 +1,11 @@
+# 排除本地依赖、构建产物、缓存和敏感配置。
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+*.dump
+*.backup
+*.backup

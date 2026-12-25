@@ -1,0 +1,431 @@
+/* 全站样式：统一博客、阅读页和后台的颜色、间距与表单布局。 */
+:root {
+  color: #202937;
+  background: #f6f8fb;
+  font: 15px/1.6 Inter, "Microsoft YaHei", system-ui, sans-serif;
+  --surface: #fff;
+  --muted: #596577;
+  --border: #e0e5ed;
+  --accent: #2f57a3;
+  --accent-soft: #eaf0fc;
+  --el-color-primary: var(--accent);
+  --el-color-primary-light-3: #4a70ba;
+  --el-color-primary-light-5: #7895ca;
+  --el-color-primary-light-7: #adc0e7;
+  --el-color-primary-light-8: #cedbf3;
+  --el-color-primary-light-9: var(--accent-soft);
+  --el-color-primary-dark-2: #254786;
+  --el-border-radius-base: 8px;
+  --el-border-color: var(--border);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+h1, h2, p {
+  margin-top: 0;
+}
+
+h1 {
+  margin-bottom: 0;
+  font-size: 28px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+a {
+  color: var(--accent);
+  text-underline-offset: 3px;
+}
+
+:where(a, button, input, textarea):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.container {
+  width: calc(100% - 48px);
+  max-width: 1080px;
+  margin-inline: auto;
+}
+
+main {
+  padding-block: 48px 64px;
+}
+
+.paper, .notice, .post-grid li {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+/* 导航和主要操作使用同一种蓝色，普通链接保持文字样式。 */
+.site-header {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.navbar,
+.toolbar,
+.archive-heading,
+.switcher,
+.workspace-bar,
+.editor-actions,
+.row-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.navbar, .toolbar, .workspace-bar {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.navbar {
+  gap: 12px 22px;
+  min-height: 68px;
+  padding-block: 12px;
+}
+
+.navbar a, .write-link, .back-link, .post-card {
+  text-decoration: none;
+}
+
+.navbar a:not(.write-link, .brand) {
+  color: var(--muted);
+}
+
+.navbar a:not(.write-link, .brand):is(:hover, .router-link-exact-active),
+.post-card:hover {
+  color: var(--accent);
+}
+
+.navbar .brand {
+  margin-right: auto;
+  color: inherit;
+  font-size: 18px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.write-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.write-link:hover {
+  background: var(--el-color-primary-dark-2);
+}
+
+.write-link svg, .back-link svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* 首页按标题、摘要和字数分层，搜索和视图切换靠右排列。 */
+.toolbar, .workspace-bar {
+  margin-bottom: 24px;
+}
+
+.archive-heading {
+  margin-right: auto;
+}
+
+.count, .post-length {
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.el-input.search-field {
+  width: 216px;
+  --el-input-height: 38px;
+}
+
+.switcher {
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.switcher button {
+  padding: 4px 9px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--muted);
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.switcher button:is(:hover, [aria-pressed="true"]) {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.switcher button[aria-pressed="true"] {
+  font-weight: 600;
+}
+
+.post-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.post-grid.list-mode {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.post-grid article {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 150px;
+  padding: 20px;
+  overflow-wrap: anywhere;
+}
+
+.list-mode article {
+  min-height: 0;
+}
+
+.post-grid h2 {
+  margin-bottom: 8px;
+  font-size: 18px;
+  line-height: 1.45;
+}
+
+.post-card {
+  color: inherit;
+}
+
+.post-summary {
+  flex: 1;
+  margin-bottom: 16px;
+  color: var(--muted);
+}
+
+.post-length {
+  margin-bottom: 0;
+}
+
+.notice {
+  margin: 0;
+  padding: 32px 24px;
+  text-align: center;
+  color: var(--muted);
+}
+
+button.text-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* 阅读页限制正文行宽，后台用分隔线区分文章。 */
+.reading {
+  max-width: 800px;
+}
+
+.back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+
+.reading article {
+  padding: 36px 40px;
+}
+
+.reading h1 {
+  margin-bottom: 24px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.post-table {
+  margin: 0;
+  padding: 0 20px;
+  list-style: none;
+}
+
+.post-table li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  padding-block: 16px;
+}
+
+.post-table li + li {
+  border-top: 1px solid var(--border);
+}
+
+.row-title {
+  color: inherit;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.state {
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: #f2f4f8;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.state.published {
+  background: #e9f4ee;
+  color: #256146;
+}
+
+/* 登录表单与编辑器沿用同样的边框和控件间距。 */
+.login-box {
+  max-width: 400px;
+  margin-inline: auto;
+  padding: 28px;
+}
+
+.login-box h1 {
+  margin-bottom: 22px;
+  font-size: 23px;
+}
+
+.login-fields {
+  display: grid;
+  gap: 10px;
+}
+
+.login-fields .el-button {
+  margin-top: 6px;
+}
+
+.login-box [role="status"] {
+  margin: 16px 0 0;
+  color: var(--muted);
+}
+
+fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.editor-actions {
+  justify-content: flex-end;
+  margin-bottom: 16px;
+}
+
+.editor-actions .el-button + .el-button {
+  margin-left: 0;
+}
+
+.editor-actions > span {
+  margin-right: auto;
+  color: var(--muted);
+}
+
+.editor-title, .editor textarea {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+}
+
+.editor-title {
+  padding: 18px 20px;
+  font: 600 20px/1.5 Inter, "Microsoft YaHei", system-ui, sans-serif;
+}
+
+.editor-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid var(--border);
+}
+
+.editor-split section {
+  border-left: 1px solid var(--border);
+}
+
+.pane-label {
+  display: block;
+  margin: 0;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: #f7f9fc;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.editor textarea, .editor .prose {
+  height: 360px;
+  padding: 16px;
+  overflow-y: auto;
+}
+
+.editor textarea {
+  resize: vertical;
+  font: 14px/1.7 Consolas, "Microsoft YaHei", monospace;
+}
+
+.editor :focus-visible {
+  outline-offset: -2px;
+}
+
+/* 文章和实时预览共享 Markdown 排版。 */
+.prose {
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+}
+
+.prose > :first-child {
+  margin-top: 0;
+}
+
+.prose img {
+  max-width: 100%;
+  height: auto;
+}
+
+.prose pre, .prose table {
+  display: block;
+  overflow-x: auto;
+}
+
+.prose pre {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #f7f9fc;
+}

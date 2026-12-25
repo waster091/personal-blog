@@ -1,0 +1,34 @@
+-- 博客数据库初始化：创建文章、修改稿、管理员和登录会话所需的表。
+BEGIN;
+
+-- 保存未发布的草稿和访客可读的公开文章。
+CREATE TABLE IF NOT EXISTS posts (
+    id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft'
+        CHECK (status IN ('draft', 'published'))
+);
+
+-- 保存已发布文章的待发布修改，每篇最多一份。
+CREATE TABLE IF NOT EXISTS post_revisions (
+    post_id INTEGER PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+
+-- 保存管理员用户名和密码哈希。
+CREATE TABLE IF NOT EXISTS admins (
+    id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL
+);
+
+-- 保存登录令牌的哈希、关联的管理员和过期时间。
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    token_hash TEXT PRIMARY KEY,
+    admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+COMMIT;
