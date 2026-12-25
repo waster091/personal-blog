@@ -104,7 +104,8 @@ def login_admin(credentials: AdminLoginRequest, response: Response):
         max_age=8 * 60 * 60,
         httponly=True,
         samesite="lax",
-        secure=False,  # 当前用本机 HTTP 调试，正式上线使用 HTTPS 并改成 True。
+        # 线上启用 Secure，浏览器只通过 HTTPS 发送登录 Cookie。
+        secure=os.getenv("BLOG_COOKIE_SECURE", "false").lower() == "true",  # 当前用本机 HTTP 调试，正式上线使用 HTTPS 并改成 True。
         path="/api/admin",
     )
     return {"verified": True, "username": admin["username"]}
