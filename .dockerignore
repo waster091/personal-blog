@@ -1,0 +1,13 @@
+# 排除 Git 历史和本地生成的依赖、构建产物及缓存。
+.git
+**/node_modules
+**/dist
+**/.venv
+**/__pycache__
+**/*.pyc
+
+# 排除本地环境配置和数据库备份。
+**/.env
+**/.env.*
+**/*.dump
+**/*.backup

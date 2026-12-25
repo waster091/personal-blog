@@ -6,12 +6,22 @@ from fastapi import Cookie, FastAPI, HTTPException, Response,Depends
 from psycopg.rows import dict_row
 from pwdlib import PasswordHash
 from pydantic import BaseModel,Field
-
+# Path 用来定位构建产物，FileResponse 用来把文件返回给浏览器。
+from pathlib import Path
+from fastapi.responses import FileResponse
 app = FastAPI()
 
 
 # 创建 PostgreSQL 连接：优先使用部署环境的配置，本地开发有默认值。
 def connect_db():
+    # 设置了云数据库连接地址时，优先连接 Neon。
+    database_url = os.getenv("DATABASE_URL")
+    if database_url:
+        return psycopg.connect(
+            database_url,
+            row_factory=dict_row,
+            connect_timeout=10,
+        )
     return psycopg.connect(
         host=os.getenv("BLOG_DB_HOST", "127.0.0.1"),
         port=int(os.getenv("BLOG_DB_PORT", "5432")),
@@ -315,3 +325,33 @@ def publish_post_update(
         ).fetchone()
 
     return updated_post
+
+# 定位 Docker 镜像里与 main.py 同级的前端构建目录。
+WEB_DIST = Path(__file__).resolve().parent / "dist"
+
+
+# 优先返回真实文件，其余网页地址交给 Vue Router 处理。
+@app.get("/{path:path}", include_in_schema=False)
+def serve_frontend(path: str):
+    # 未匹配的 API 请求仍然返回 404。
+    if path == "api" or path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="接口不存在")
+
+    # 只允许读取 dist 内的文件。
+    requested_file = (WEB_DIST / path).resolve()
+    if not requested_file.is_relative_to(WEB_DIST):
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    if requested_file.is_file():
+        return FileResponse(requested_file)
+
+    # 缺失的脚本、样式和图片应返回 404。
+    if path.startswith("assets/") or requested_file.suffix:
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    # 首页和直接打开的文章链接都先加载 Vue 的入口。
+    index_file = WEB_DIST / "index.html"
+    if not index_file.is_file():
+        raise HTTPException(status_code=404, detail="前端尚未构建")
+
+    return FileResponse(index_file)
