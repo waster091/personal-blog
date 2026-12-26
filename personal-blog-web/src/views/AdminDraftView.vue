@@ -2,6 +2,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { RouterLink } from 'vue-router'
+import { parsePostTags } from '../postTags'
 import PostEditor from '../components/PostEditor.vue'
 import { ElButton } from 'element-plus/es/components/button/index'
 import { useUnsavedChangesWarning } from '../composables/useUnsavedChangesWarning'
@@ -9,12 +10,13 @@ import { useUnsavedChangesWarning } from '../composables/useUnsavedChangesWarnin
 // 记录表单内容和首次保存的结果。
 const title = ref('')
 const body = ref('')
+const tags = ref('')
 const isSaving = ref(false)
 const savedPostId = ref<number | null>(null)
 const message = ref('')
 // 首次保存前，只要标题或正文有输入，就提醒用户先保存。
 const hasUnsavedChanges = computed(() =>
-  savedPostId.value === null && (title.value !== '' || body.value !== ''),
+  savedPostId.value === null && (title.value !== '' || body.value !== '' || tags.value.trim() !== ''),
 )
 
 // 保存成功后会拿到文章编号，离开提醒随即关闭。
@@ -33,6 +35,7 @@ async function saveDraft() {
             body: JSON.stringify({
                 title: title.value.trim(),
                 body: body.value,
+                tags: parsePostTags(tags.value),
             }),
         })
 
@@ -77,7 +80,7 @@ async function saveDraft() {
     <p v-if="message" role="status">{{ message }}</p>
     <!-- 保存成功后锁定表单，通过编辑入口继续修改同一条记录。 -->
     <fieldset :disabled="isSaving || savedPostId !== null">
-      <PostEditor v-model:title="title" v-model:body="body" />
+      <PostEditor v-model:title="title" v-model:body="body" v-model:tags="tags" />
     </fieldset>
   </form>
 </template>

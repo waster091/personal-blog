@@ -1,5 +1,6 @@
 <!-- 公开阅读页：按文章编号取回正文，统一显示 Markdown 排版。 -->
 <script setup lang="ts">
+import { formatPostDate } from '../formatPostDate'
 import { Back } from '@element-plus/icons-vue'
 import { ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
@@ -8,7 +9,9 @@ import MarkdownContent from '../components/MarkdownContent.vue'
 type Post = {
   id: number
   title: string
+  published_at: string | null
   body: string
+  tags: string[]
 }
 
 const route = useRoute()
@@ -57,6 +60,12 @@ watch(
     <RouterLink class="back-link" to="/"><Back aria-hidden="true" />返回首页</RouterLink>
     <article v-if="post" class="paper">
       <h1>{{ post.title }}</h1>
+      <small v-if="post.published_at">发布于 <time :datetime="post.published_at">{{ formatPostDate(post.published_at) }}</time></small>
+      <!-- 点击标签后打开对应的文章列表。 -->
+      <p v-if="post.tags?.length">
+        <RouterLink v-for="tag in post.tags" :key="tag" class="text-link"
+          :to="{ path: '/', query: { tag } }">#{{ tag }} </RouterLink>
+      </p>
       <MarkdownContent :source="post.body" />
     </article>
     <p v-else class="notice" role="status">{{ message }}</p>

@@ -2,6 +2,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
+import { parsePostTags } from '../postTags'
 import PostEditor from '../components/PostEditor.vue'
 import { ElButton } from 'element-plus/es/components/button/index'
 import { useUnsavedChangesWarning } from '../composables/useUnsavedChangesWarning'
@@ -10,11 +11,14 @@ type Draft = {
     id: number
     title: string
     body: string
+    tags: string[]
     status: 'draft' | 'published'
+    has_revision: boolean
 }
 
 const route = useRoute()
 const draft = ref<Draft | null>(null)
+const tags = ref('')
 // 保留数据库里最后一次确认的标题和正文，用来对照当前输入。
 const savedDraft = ref<Draft | null>(null)
 
@@ -24,7 +28,8 @@ const hasUnsavedChanges = computed(() => {
 
     return (
         draft.value.title !== savedDraft.value.title ||
-        draft.value.body !== savedDraft.value.body
+        draft.value.body !== savedDraft.value.body ||
+        JSON.stringify(parsePostTags(tags.value)) !== JSON.stringify(savedDraft.value.tags ?? [])
     )
 })
 
@@ -59,6 +64,7 @@ async function loadDraft() {
 
         // 把后端返回的 JSON 放进响应式变量，Vue 会更新表单。
         draft.value = await response.json()
+        tags.value = draft.value?.tags?.join(', ') ?? ''
         // 复制后端确认的数据，避免编辑表单时把对照版本一起改掉。
         savedDraft.value = draft.value ? { ...draft.value } : null
     } catch (error) {
@@ -92,6 +98,7 @@ async function saveDraft() {
             body: JSON.stringify({
                 title: currentDraft.title.trim(),
                 body: currentDraft.body,
+                tags: parsePostTags(tags.value),
             }),
         })
 
@@ -117,6 +124,7 @@ async function saveDraft() {
 
         // 用后端确认保存的数据更新表单，例如显示去掉首尾空格后的标题。
         draft.value = await response.json()
+        tags.value = draft.value?.tags?.join(', ') ?? ''
         // 复制后端确认的数据，避免编辑表单时把对照版本一起改掉。
         savedDraft.value = draft.value ? { ...draft.value } : null
         saveMessage.value = currentDraft.status === 'published' ? '修改稿已保存。' : '草稿已保存。'
@@ -179,38 +187,88 @@ async function publishDraft() {
         isPublishing.value = false
     }
 }
+// 记录丢弃请求的进度，用来锁定编辑表单。
+const isDiscarding = ref(false)
+
+// 删除已保存的修改稿，并把编辑器恢复到当前公开版。
+async function discardRevision() {
+    const currentDraft = draft.value
+    if (!currentDraft?.has_revision || isDiscarding.value || isSaving.value || isPublishing.value) return
+
+    if (!window.confirm('确定丢弃待发布修改吗？当前表单中未保存的输入也会清除。')) return
+
+    isDiscarding.value = true
+    saveMessage.value = ''
+    publishMessage.value = ''
+
+    try {
+        const response = await fetch(`/api/admin/posts/${currentDraft.id}/revision`, {
+            method: 'DELETE',
+        })
+
+        if (response.status === 401) {
+            saveMessage.value = '登录已失效，请重新登录后再试。'
+            return
+        }
+
+        if (!response.ok) {
+            saveMessage.value = '丢弃失败，请到后台列表确认文章状态。'
+            return
+        }
+
+        // 丢弃接口返回公开版的编号、标题、正文和状态。
+        const publicPost: Omit<Draft, 'has_revision'> = await response.json()
+
+        // 补上修改稿状态，得到一份字段齐全的编辑数据。
+        const restoredDraft: Draft = { ...publicPost, has_revision: false }
+
+        // 表单和保存记录各用一份副本，后续编辑时仍能检测未保存的修改。
+        draft.value = restoredDraft
+        tags.value = restoredDraft.tags?.join(', ') ?? ''
+        savedDraft.value = { ...restoredDraft }
+    } catch {
+        saveMessage.value = '未能确认丢弃结果，请检查网络后重试。'
+    } finally {
+        isDiscarding.value = false
+    }
+}
 </script>
 
 <template>
-  <section class="container workspace">
-    <div class="workspace-bar">
-      <h1>{{ draft?.status === 'published' ? '编辑文章' : '编辑草稿' }}</h1>
-      <RouterLink class="text-link" to="/admin/login" target="_blank" rel="noopener">管理员登录</RouterLink>
-    </div>
-    <p v-if="isLoading" class="notice" role="status">正在加载文章…</p>
-    <p v-else-if="message" class="notice" role="status">{{ message }}</p>
-
-    <!-- 分开保存与发布操作。在有未保存修改时禁用发布。 -->
-    <form v-else-if="draft" @submit.prevent="saveDraft">
-      <fieldset :disabled="isSaving || isPublishing || publishedPostId !== null">
-        <div v-if="publishedPostId === null" class="editor-actions">
-          <span v-if="hasUnsavedChanges">有未保存的修改</span>
-          <ElButton native-type="submit" :loading="isSaving" :disabled="isPublishing">
-            {{ draft.status === 'published' ? '保存修改稿' : '保存草稿' }}
-          </ElButton>
-          <ElButton type="primary" :loading="isPublishing" :disabled="hasUnsavedChanges || isSaving"
-            @click="publishDraft">
-            {{ draft.status === 'published' ? '发布更新' : '发布' }}
-          </ElButton>
+    <section class="container workspace">
+        <div class="workspace-bar">
+            <h1>{{ draft?.status === 'published' ? '编辑文章' : '编辑草稿' }}</h1>
+            <RouterLink class="text-link" to="/admin/login" target="_blank" rel="noopener">管理员登录</RouterLink>
         </div>
-        <p v-if="publishMessage || saveMessage" role="status">{{ publishMessage || saveMessage }}</p>
-        <RouterLink v-if="publishedPostId !== null" class="back-link" :to="`/post/${publishedPostId}`">
-          查看已发布文章 →
-        </RouterLink>
-        <!-- 再次编辑时清除上一次提交的结果。 -->
-        <PostEditor v-model:title="draft.title" v-model:body="draft.body"
-          @input="saveMessage = ''; publishMessage = ''" />
-      </fieldset>
-    </form>
-  </section>
+        <p v-if="isLoading" class="notice" role="status">正在加载文章…</p>
+        <p v-else-if="message" class="notice" role="status">{{ message }}</p>
+
+        <!-- 分开保存与发布操作。在有未保存修改时禁用发布。 -->
+        <form v-else-if="draft" @submit.prevent="saveDraft">
+            <fieldset :disabled="isSaving || isPublishing || isDiscarding || publishedPostId !== null">
+                <div v-if="publishedPostId === null" class="editor-actions">
+                    <span v-if="hasUnsavedChanges">有未保存的修改</span>
+                    <ElButton native-type="submit" :loading="isSaving" :disabled="isPublishing">
+                        {{ draft.status === 'published' ? '保存修改稿' : '保存草稿' }}
+                    </ElButton>
+                    <ElButton type="primary" :loading="isPublishing" :disabled="hasUnsavedChanges || isSaving"
+                        @click="publishDraft">
+                        {{ draft.status === 'published' ? '发布更新' : '发布' }}
+                    </ElButton>
+                    <!-- 已发布文章有修改稿时，才显示丢弃按钮。 -->
+                    <ElButton v-if="draft.status === 'published' && draft.has_revision" native-type="button"
+                        :loading="isDiscarding" @click="discardRevision">
+                        丢弃待发布修改
+                    </ElButton>
+                </div>
+                <p v-if="publishMessage || saveMessage" role="status">{{ publishMessage || saveMessage }}</p>
+                <RouterLink v-if="publishedPostId !== null" class="back-link" :to="`/post/${publishedPostId}`">
+                    查看已发布文章 →
+                </RouterLink>
+                <!-- 再次编辑时清除上一次提交的结果。 -->
+                <PostEditor v-model:title="draft.title" v-model:body="draft.body" v-model:tags="tags"
+                    @input="saveMessage = ''; publishMessage = ''" />
+            </fieldset>
+        </form>
+    </section>
 </template>

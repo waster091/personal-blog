@@ -2,13 +2,20 @@ import os
 import hashlib
 import secrets
 import psycopg
-from fastapi import Cookie, FastAPI, HTTPException, Response,Depends
+from fastapi import Cookie, FastAPI, HTTPException, Response,Depends,Request
 from psycopg.rows import dict_row
 from pwdlib import PasswordHash
 from pydantic import BaseModel,Field
 # Path 用来定位构建产物，FileResponse 用来把文件返回给浏览器。
 from pathlib import Path
 from fastapi.responses import FileResponse
+
+# 生成安全的图片文件名，并从后端请求 Supabase Storage。
+from uuid import UUID, uuid4
+from urllib.error import HTTPError, URLError
+from urllib.request import Request as StorageRequest, urlopen
+
+from starlette.concurrency import run_in_threadpool
 app = FastAPI()
 
 
@@ -171,8 +178,8 @@ def create_draft(draft: DraftRequest, _admin: dict = Depends(get_current_admin))
     with connect_db() as connection:
         post = connection.execute(
             """
-            INSERT INTO posts (title, body, status)
-            VALUES (%s, %s, 'draft')
+            INSERT INTO posts (title, body, status, updated_at)
+            VALUES (%s, %s, 'draft', NOW())
             RETURNING id, title, status
             """,
             (title, draft.body),
@@ -191,7 +198,8 @@ def get_editable_post(post_id: int, _admin: dict = Depends(get_current_admin)):
                 p.id,
                 COALESCE(r.title, p.title) AS title,
                 COALESCE(r.body, p.body) AS body,
-                p.status
+                p.status,
+                (r.post_id IS NOT NULL) AS has_revision
             FROM posts AS p
             LEFT JOIN post_revisions AS r ON r.post_id = p.id
             WHERE p.id = %s
@@ -228,7 +236,7 @@ def save_post_edits(
         if post["status"] == "draft":
             # 尚未发布，可以直接保存到文章表。
             connection.execute(
-                "UPDATE posts SET title = %s, body = %s WHERE id = %s",
+                "UPDATE posts SET title = %s, body = %s, updated_at = NOW() WHERE id = %s",
                 (title, draft.body, post_id),
             )
         else:
@@ -238,9 +246,10 @@ def save_post_edits(
                 INSERT INTO post_revisions (post_id, title, body)
                 VALUES (%s, %s, %s)
                 ON CONFLICT (post_id) DO UPDATE
-                SET title = EXCLUDED.title, body = EXCLUDED.body
+                SET title = EXCLUDED.title, body = EXCLUDED.body,
+                UPDATE posts SET updated_at = NOW() WHERE id = %s,
                 """,
-                (post_id, title, draft.body),
+                (post_id, title, draft.body, post_id),
             )
 
     # 数据库提交成功后，返回刚保存的编辑内容。
@@ -249,6 +258,8 @@ def save_post_edits(
         "title": title,
         "body": draft.body,
         "status": post["status"],
+        # 已发布文章保存成功后，数据库中就有一份修改稿。
+        "has_revision": post["status"] == "published",
     }
 
 # 后台文章列表：先检查管理员会话，再返回草稿和已发布文章的摘要。
@@ -276,7 +287,9 @@ def publish_draft(
         published_post = connection.execute(
             """
             UPDATE posts
-            SET status = 'published'
+            SET status = 'published',
+                published_at = COALESCE(published_at, NOW()),
+                updated_at = NOW()
             WHERE id = %s AND status = 'draft'
             RETURNING id, title, status
             """,
@@ -288,9 +301,67 @@ def publish_draft(
         raise HTTPException(status_code=404, detail="没有找到可发布的草稿")
 
     return published_post
+# 后台删除草稿接口：验证管理员身份，根据文章编号删除未发布的草稿。
+@app.delete("/api/admin/posts/{post_id}")
+def delete_draft(
+    post_id: int,
+    _admin: dict = Depends(get_current_admin),
+):
+    # 在同一条 SQL 里检查文章状态并删除，确保只删除草稿。
+    with connect_db() as connection:
+        deleted_post = connection.execute(
+            """
+            DELETE FROM posts
+            WHERE id = %s AND status = 'draft'
+            RETURNING id
+            """,
+            (post_id,),
+        ).fetchone()
 
+        # 编号不存在，或者文章已经发布，都返回 404。
+        if deleted_post is None:
+            raise HTTPException(status_code=404, detail="没有找到可删除的草稿")
+
+    # with 正常结束后，数据库会提交删除，再把被删除的编号返回给前端。
+    return {"id": deleted_post["id"]}
+# 后台下架接口：检查管理员身份，把已发布文章转回草稿。
+@app.post("/api/admin/posts/{post_id}/unpublish")
+def unpublish_post(
+    post_id: int,
+    _admin: dict = Depends(get_current_admin),
+):
+    with connect_db() as connection:
+        # 修改文章状态。UPDATE 会锁住这篇文章，直到事务结束。
+        post = connection.execute(
+            """
+            UPDATE posts
+            SET status = 'draft', updated_at = NOW()
+            WHERE id = %s AND status = 'published'
+            RETURNING id, status
+            """,
+            (post_id,),
+        ).fetchone()
+
+        if post is None:
+            raise HTTPException(status_code=404, detail="没有找到可下架的文章")
+
+        # 取出已经保存的修改稿，同时移除独立的修改稿记录。
+        revision = connection.execute(
+            "DELETE FROM post_revisions WHERE post_id = %s RETURNING title, body",
+            (post_id,),
+        ).fetchone()
+
+        # 有修改稿就用它接着编辑，否则保留文章原来的内容。
+        if revision is not None:
+            connection.execute(
+                "UPDATE posts SET title = %s, body = %s WHERE id = %s",
+                (revision["title"], revision["body"], post_id),
+            )
+
+    return post
 # 发布文章更新：验证管理员会话，把已保存的修改稿应用到公开文章。
 @app.post("/api/admin/posts/{post_id}/publish-update")
+
 def publish_post_update(
     post_id: int,
     _admin: dict = Depends(get_current_admin),
@@ -318,7 +389,9 @@ def publish_post_update(
         updated_post = connection.execute(
             """
             UPDATE posts
-            SET title = %s, body = %s
+            SET title = %s,
+            body = %s,
+            updated_at = NOW()
             WHERE id = %s
             RETURNING id, title, body, status
             """,
@@ -326,7 +399,164 @@ def publish_post_update(
         ).fetchone()
 
     return updated_post
+# 后台丢弃修改稿接口：验证管理员身份，删除修改稿并返回当前公开版。
+@app.delete("/api/admin/posts/{post_id}/revision")
+def discard_post_revision(
+    post_id: int,
+    _admin: dict = Depends(get_current_admin),
+):
+    with connect_db() as connection:
+        # 先锁定已发布的文章，与保存、发布更新和下架使用同一行锁。
+        post = connection.execute(
+            """
+            SELECT id, title, body, status
+            FROM posts
+            WHERE id = %s AND status = 'published'
+            FOR UPDATE
+            """,
+            (post_id,),
+        ).fetchone()
 
+        if post is None:
+            raise HTTPException(status_code=404, detail="没有找到已发布的文章")
+
+        # 删除这篇文章的修改稿。如果修改稿已被删除，继续返回公开版。
+        connection.execute(
+            "DELETE FROM post_revisions WHERE post_id = %s",
+            (post_id,),
+        )
+
+    # 数据库提交后，把公开版交给前端恢复编辑器内容。
+    return post
+
+# 图片上传限制：单张最多 5 MiB，第一版支持 PNG、JPEG 和 WebP。
+MAX_IMAGE_SIZE = 5 * 1024 * 1024
+IMAGE_TYPES = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "webp": "image/webp",
+}
+
+
+# 用文件头识别格式，避免直接信任浏览器提供的文件类型。
+def detect_image_extension(data: bytes) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "webp"
+
+    raise HTTPException(status_code=415, detail="请选择 PNG、JPEG 或 WebP 图片")
+
+
+# FastAPI 使用服务器端密钥向 Supabase 上传或读取文件。
+def request_storage(
+    object_path: str,
+    data: bytes | None = None,
+    content_type: str | None = None,
+) -> bytes:
+    project_url = os.getenv("SUPABASE_URL", "").rstrip("/")
+    secret_key = os.getenv("SUPABASE_SECRET_KEY")
+
+    if not project_url or not secret_key:
+        raise HTTPException(status_code=503, detail="图片存储尚未配置")
+
+    headers = {"apikey": secret_key}
+    if content_type:
+        headers["Content-Type"] = content_type
+
+    request = StorageRequest(
+        f"{project_url}/storage/v1/object/{object_path}",
+        data=data,
+        headers=headers,
+    )
+
+    try:
+        with urlopen(request, timeout=15) as response:
+            return response.read(MAX_IMAGE_SIZE + 1)
+    except HTTPError as error:
+        if data is None and error.code == 404:
+            raise HTTPException(status_code=404, detail="图片不存在") from None
+        raise HTTPException(status_code=502, detail="图片存储请求失败") from None
+    except (URLError, OSError):
+        raise HTTPException(status_code=502, detail="暂时无法连接图片存储") from None
+
+
+# 管理员上传图片，成功后返回可以写进 Markdown 的相对地址。
+@app.post("/api/admin/images", status_code=201)
+async def upload_image(request: Request, _admin: dict = Depends(get_current_admin)):
+    image = bytearray()
+
+    # 分段读取文件，超过大小限制时立即结束请求。
+    async for chunk in request.stream():
+        if len(image) + len(chunk) > MAX_IMAGE_SIZE:
+            raise HTTPException(status_code=413, detail="图片不能超过 5 MiB")
+        image.extend(chunk)
+
+    data = bytes(image)
+    extension = detect_image_extension(data)
+    filename = f"{uuid4()}.{extension}"
+
+    await run_in_threadpool(
+        request_storage,
+        f"blog-images/{filename}",
+        data,
+        IMAGE_TYPES[extension],
+    )
+
+    return {"url": f"/api/images/{filename}"}
+
+
+# 读取私有图片，并按正确的图片类型返回给浏览器。
+def read_image(image_id: UUID, extension: str) -> Response:
+    content_type = IMAGE_TYPES.get(extension)
+    if content_type is None:
+        raise HTTPException(status_code=404, detail="图片不存在")
+
+    data = request_storage(f"authenticated/blog-images/{image_id}.{extension}")
+    if len(data) > MAX_IMAGE_SIZE:
+        raise HTTPException(status_code=502, detail="存储中的图片超过大小限制")
+
+    return Response(
+        content=data,
+        media_type=content_type,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+# 编辑器预览图片时，复用现有的管理员登录校验。
+@app.get("/api/admin/images/{image_id}.{extension}")
+def preview_image(
+    image_id: UUID,
+    extension: str,
+    _admin: dict = Depends(get_current_admin),
+):
+    return read_image(image_id, extension)
+
+
+# 访客读取图片前，检查有没有已发布文章引用这个地址。
+@app.get("/api/images/{image_id}.{extension}")
+def public_image(image_id: UUID, extension: str):
+    reference = f"](/api/images/{image_id}.{extension})"
+
+    with connect_db() as connection:
+        post = connection.execute(
+            """
+            SELECT 1 FROM posts
+            WHERE status = 'published' AND strpos(body, %s) > 0
+            LIMIT 1
+            """,
+            (reference,),
+        ).fetchone()
+
+    if post is None:
+        raise HTTPException(status_code=404, detail="图片不存在")
+
+    return read_image(image_id, extension)
 # 定位 Docker 镜像里与 main.py 同级的前端构建目录。
 WEB_DIST = Path(__file__).resolve().parent / "dist"
 
