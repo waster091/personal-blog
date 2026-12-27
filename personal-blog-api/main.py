@@ -882,11 +882,11 @@ class WritingSuggestions(BaseModel):
     tags: list[str]
 
 
-# 管理员主动请求时，才把正文交给 OpenAI 生成结构化建议。
+# 管理员主动请求时，才把正文交给 DeepSeek 生成结构化建议。
 @app.post("/api/admin/writing-suggestions", response_model=WritingSuggestions)
 def suggest_writing(draft: WritingSuggestionsRequest, _admin: dict = Depends(get_current_admin)):
-    api_key = os.getenv("OPENAI_API_KEY")
-    model = os.getenv("OPENAI_MODEL")
+    api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    model = os.getenv("DEEPSEEK_MODEL", "").strip()
     if not api_key or not model:
         raise HTTPException(status_code=503, detail="写作助手尚未配置")
 
@@ -894,9 +894,10 @@ def suggest_writing(draft: WritingSuggestionsRequest, _admin: dict = Depends(get
     if not body:
         raise HTTPException(status_code=422, detail="请先输入正文")
 
+    # 标题、摘要和标签任务使用直接生成，输出由 JSON Schema 约束。
     payload = {
         "model": model,
-        "store": False,
+        "reasoning": {"effort": "none"},
         "max_output_tokens": 2000,
         "instructions": (
             "你是博客编辑。根据用户提供的文章建议一个标题、一段纯文本摘要和最多五个标签，"
@@ -908,7 +909,6 @@ def suggest_writing(draft: WritingSuggestionsRequest, _admin: dict = Depends(get
             "format": {
                 "type": "json_schema",
                 "name": "writing_suggestions",
-                "strict": True,
                 "schema": {
                     **WritingSuggestions.model_json_schema(),
                     "additionalProperties": False,
@@ -917,7 +917,7 @@ def suggest_writing(draft: WritingSuggestionsRequest, _admin: dict = Depends(get
         },
     }
     request = UpstreamRequest(
-        "https://api.openai.com/v1/responses",
+        "https://api.deepseek.com/responses",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
     )
@@ -931,10 +931,10 @@ def suggest_writing(draft: WritingSuggestionsRequest, _admin: dict = Depends(get
                 if content.get("type") == "output_text":
                     return WritingSuggestions.model_validate_json(content["text"])
     except HTTPError as error:
-        logger.warning("OpenAI writing suggestions HTTP %s", error.code)
+        logger.warning("DeepSeek writing suggestions HTTP %s", error.code)
         error.close()
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-        logger.warning("OpenAI writing suggestions failed: %s", type(error).__name__)
+        logger.warning("DeepSeek writing suggestions failed: %s", type(error).__name__)
 
     raise HTTPException(status_code=502, detail="暂时未能生成写作建议，请稍后重试")
 

@@ -9,9 +9,20 @@
 ## 部署顺序
 
 1. 推送代码前，在 Supabase 的 **SQL Editor** 打开 **New query**，粘贴并运行 `personal-blog-api/schema.sql`。这次会给 `posts` 增加 `deleted_at`，用来保存草稿移入回收站的时间。脚本支持重复运行，已有文章会保留。
-2. 在 Render 服务的 **Environment** 中确认已有的 `DATABASE_URL`、`SUPABASE_URL`、`SUPABASE_SECRET_KEY` 和线上 Cookie 配置。要使用 AI 写作助手，还要设置 `OPENAI_API_KEY` 和 `OPENAI_MODEL`，选择账户有权限调用、支持 Responses API 结构化输出的模型。密钥只放在后端环境变量中。
+2. 在 Render 服务的 **Environment** 中确认已有的 `DATABASE_URL`、`SUPABASE_URL`、`SUPABASE_SECRET_KEY` 和线上 Cookie 配置。要使用 AI 写作助手，按下方说明设置 DeepSeek 环境变量。
 3. 将代码提交并推送到 GitHub 的 `master` 分支。Render 会读取 `Dockerfile`，构建 Vue 并启动 FastAPI。等 **Events** 里本次部署显示 **Live** 再验证。
 4. 如果本地后端使用另一套 PostgreSQL 数据库，本地验证前也要在那套数据库运行同一份 SQL。
+
+## AI 写作助手配置
+
+在 Render 的 **personal-blog → Environment** 添加以下变量，保存后部署包含 DeepSeek 接入的代码。
+
+| 环境变量 | 值 |
+| --- | --- |
+| `DEEPSEEK_API_KEY` | 在 DeepSeek 开放平台创建的 API 密钥 |
+| `DEEPSEEK_MODEL` | `deepseek-flash` |
+
+密钥只放在后端环境变量中。管理员点击「生成写作建议」时，FastAPI 会将当前正文发给 DeepSeek，并验证返回的标题、摘要和标签。
 
 ## 部署验证清单
 

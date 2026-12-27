@@ -74,7 +74,7 @@ function applySuggestion(field: keyof Suggestions) {
 <template>
   <details v-if="currentUsername" class="writing-assistant">
     <summary>AI 写作助手</summary>
-    <p>点击生成会将当前正文发送给 OpenAI。</p>
+    <p>点击生成会将当前正文发送给 DeepSeek。</p>
     <button type="button" :disabled="isLoading || !body.trim()" @click="generate">
       {{ isLoading ? '生成中…' : '生成写作建议' }}
     </button>
