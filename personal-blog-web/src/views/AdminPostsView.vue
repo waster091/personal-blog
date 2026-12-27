@@ -1,5 +1,6 @@
 <!-- 后台文章列表页：按标题和状态筛选文章，支持批量添加、发布、下架和删除。 -->
 <script setup lang="ts">
+import { downloadBackup } from '../downloadBackup'
 import { formatPostDate } from '../formatPostDate'
 import { computed, onMounted, ref, watch } from 'vue'
 import { EditPen } from '@element-plus/icons-vue'
@@ -85,7 +86,7 @@ const deleteErrorMessage = ref('')
 // 确认后调用删除接口，成功后从页面列表移除草稿。
 async function deleteDraft(post: PostSummary) {
   if (isChangingPosts.value) return
-  if (!window.confirm(`确定删除草稿「${post.title}」吗？`)) return
+  if (!window.confirm(`确定把草稿「${post.title}」移入回收站吗？`)) return
 
   deleteErrorMessage.value = ''
   deletingPostId.value = post.id
@@ -108,7 +109,7 @@ async function deleteDraft(post: PostSummary) {
       return
     }
 
-    // 后端确认删除成功后，保留列表中其他文章。
+    // 后端确认移入回收站后，从正常列表移除草稿。
     posts.value = posts.value.filter((item) => item.id !== post.id)
     selectedPostIds.value = selectedPostIds.value.filter(id => id !== post.id)
   } catch {
@@ -202,7 +203,7 @@ async function createDrafts() {
 
 // 同一套提交流程处理批量发布、下架和删除，每次只提交符合条件的选中项。
 const batchActionDetails = {
-  delete: { label: '删除', item: '草稿', consequence: '删除后无法从后台恢复。' },
+  delete: { label: '删除', item: '草稿', consequence: '可以在回收站恢复。' },
   publish: { label: '发布', item: '草稿', consequence: '发布后访客可以查看。' },
   unpublish: { label: '下架', item: '已发布文章', consequence: '下架后文章将回到草稿。' },
 }
@@ -255,6 +256,24 @@ async function applyBatchAction(action: BatchPostAction) {
   }
 }
 
+// 支持下载单篇 ZIP 或全站文章备份，等待期间防止重复发起导出。
+const exporting = ref(false)
+const exportMessage = ref('')
+
+async function exportPosts(postId?: number) {
+  if (exporting.value) return
+  exporting.value = true
+  exportMessage.value = '正在打包文章和配图…'
+  try {
+    await downloadBackup(postId)
+    exportMessage.value = '备份已生成，请查看浏览器下载。'
+  } catch (error) {
+    exportMessage.value = error instanceof Error ? error.message : '下载备份失败。'
+  } finally {
+    exporting.value = false
+  }
+}
+
 onMounted(loadPosts)
 </script>
 
@@ -282,7 +301,9 @@ onMounted(loadPosts)
       </div>
 
       <!-- 始终展示批量操作入口，并用数量标明各按钮会处理哪些选中项。 -->
-      <div class="editor-actions admin-post-controls" role="group" aria-label="批量操作">
+      <div class="editor-actions admin-post-controls" role="group" aria-label="文章工具">
+        <RouterLink class="text-link" to="/admin/trash">草稿回收站</RouterLink>
+        <button type="button" :disabled="exporting" @click="exportPosts()">下载全站备份</button>
         <details>
           <summary>批量添加</summary>
           <form @submit.prevent="createDrafts">
@@ -306,6 +327,7 @@ onMounted(loadPosts)
         <span aria-live="polite">已选 {{ selectedPosts.length }} 篇</span>
       </div>
     </div>
+    <p v-if="exportMessage" class="notice" role="status">{{ exportMessage }}</p>
     <p v-if="batchMessage" class="notice" role="status">{{ batchMessage }}</p>
 
     <!-- 仅在会话验证通过后显示文章。 -->
@@ -333,6 +355,7 @@ onMounted(loadPosts)
           <small v-if="post.updated_at">最后修改 <time :datetime="post.updated_at">{{ formatPostDate(post.updated_at) }}</time></small>
         </div>
         <div class="row-actions">
+          <button type="button" :disabled="exporting" @click="exportPosts(post.id)">导出</button>
           <RouterLink v-if="post.status === 'published'" :to="`/post/${post.id}`">查看文章</RouterLink>
           <RouterLink :to="`/admin/posts/${post.id}/edit`">
             {{ post.status === 'draft' ? '编辑草稿' : '编辑文章' }}

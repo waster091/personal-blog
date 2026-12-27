@@ -1,9 +1,12 @@
 <!-- 后台文章编辑页：读取文章和修改稿，手动保存，并提交首次发布或发布更新。 -->
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { RouterLink, useRoute } from 'vue-router'
+import { onBeforeRouteUpdate, RouterLink, useRoute } from 'vue-router'
 import { parsePostTags } from '../postTags'
 import PostEditor from '../components/PostEditor.vue'
+import DraftRecoveryPrompt from '../components/DraftRecoveryPrompt.vue'
+import { useAdminSession } from '../composables/useAdminSession'
+import { useLocalDraftRecovery } from '../composables/useLocalDraftRecovery'
 import { ElButton } from 'element-plus/es/components/button/index'
 import { useUnsavedChangesWarning } from '../composables/useUnsavedChangesWarning'
 
@@ -17,6 +20,7 @@ type Draft = {
 }
 
 const route = useRoute()
+const { currentUsername, checkSession } = useAdminSession()
 const draft = ref<Draft | null>(null)
 const tags = ref('')
 // 保留数据库里最后一次确认的标题和正文，用来对照当前输入。
@@ -35,6 +39,28 @@ const hasUnsavedChanges = computed(() => {
 
 // 在页面初始化时注册离开提醒，保存成功后由计算属性解除提醒。
 useUnsavedChangesWarning(hasUnsavedChanges)
+onBeforeRouteUpdate((to, from) => {
+    if (to.params.id === from.params.id) return
+    if (isSaving.value || isPublishing.value || isDiscarding.value || isUploading.value) return false
+    return !hasUnsavedChanges.value || window.confirm('还有未保存的修改，确定打开另一篇文章吗？')
+})
+
+// 文章加载后按编号读取浏览器里的未保存副本。
+const recoveryKey = computed(() => draft.value && currentUsername.value
+    ? `blog-draft:${currentUsername.value}:${draft.value.id}`
+    : null,
+)
+const { pending, unavailable, restore, clear } = useLocalDraftRecovery(
+    recoveryKey,
+    computed(() => ({ title: draft.value?.title ?? '', body: draft.value?.body ?? '', tags: tags.value })),
+    hasUnsavedChanges,
+    (text) => {
+        if (!draft.value) return
+        draft.value.title = text.title
+        draft.value.body = text.body
+        tags.value = text.tags
+    },
+)
 
 const isLoading = ref(false)
 const message = ref('')
@@ -85,7 +111,7 @@ const saveMessage = ref('')
 // 把编辑后的标题和正文保存到当前草稿。
 async function saveDraft() {
     const currentDraft = draft.value
-    if (!currentDraft || isUploading.value || isDiscarding.value || isSaving.value || isPublishing.value || publishedPostId.value !== null) return
+    if (!currentDraft || pending.value || isUploading.value || isDiscarding.value || isSaving.value || isPublishing.value || publishedPostId.value !== null) return
 
     isSaving.value = true
     saveMessage.value = ''
@@ -123,8 +149,11 @@ async function saveDraft() {
             throw new Error(`HTTP ${response.status}`)
         }
 
-        // 用后端确认保存的数据更新表单，例如显示去掉首尾空格后的标题。
-        draft.value = await response.json()
+        // 数据库确认保存后清除本地副本，并使用返回的内容更新表单。
+        const saved: Draft = await response.json()
+        clear()
+        draft.value = saved
+        if (!currentUsername.value) void checkSession()
         tags.value = draft.value?.tags?.join(', ') ?? ''
         // 复制后端确认的数据，避免编辑表单时把对照版本一起改掉。
         savedDraft.value = draft.value ? { ...draft.value } : null
@@ -144,7 +173,7 @@ const publishMessage = ref('')
 // 发布数据库里已保存的草稿，成功后记录公开文章编号。
 async function publishDraft() {
     const currentDraft = draft.value
-    if (!currentDraft || isUploading.value || isDiscarding.value || hasUnsavedChanges.value || isSaving.value ||
+    if (!currentDraft || pending.value || isUploading.value || isDiscarding.value || hasUnsavedChanges.value || isSaving.value ||
         isPublishing.value || publishedPostId.value !== null) return
 
     isPublishing.value = true
@@ -194,7 +223,7 @@ const isDiscarding = ref(false)
 // 删除已保存的修改稿，并把编辑器恢复到当前公开版。
 async function discardRevision() {
     const currentDraft = draft.value
-    if (!currentDraft?.has_revision || isUploading.value || isDiscarding.value || isSaving.value || isPublishing.value) return
+    if (!currentDraft?.has_revision || pending.value || isUploading.value || isDiscarding.value || isSaving.value || isPublishing.value) return
 
     if (!window.confirm('确定丢弃待发布修改吗？当前表单中未保存的输入也会清除。')) return
 
@@ -224,6 +253,7 @@ async function discardRevision() {
         const restoredDraft: Draft = { ...publicPost, has_revision: false }
 
         // 表单和保存记录各用一份副本，后续编辑时仍能检测未保存的修改。
+        clear()
         draft.value = restoredDraft
         tags.value = restoredDraft.tags?.join(', ') ?? ''
         savedDraft.value = { ...restoredDraft }
@@ -247,7 +277,9 @@ async function discardRevision() {
 
         <!-- 分开保存与发布操作。在有未保存修改时禁用发布。 -->
         <form v-else-if="draft" @submit.prevent="saveDraft">
-            <fieldset :disabled="isSaving || isPublishing || isDiscarding || publishedPostId !== null">
+            <DraftRecoveryPrompt :pending="Boolean(pending)" :unavailable="unavailable"
+                @restore="restore" @discard="clear" />
+            <fieldset :disabled="Boolean(pending) || isSaving || isPublishing || isDiscarding || publishedPostId !== null">
                 <div v-if="publishedPostId === null" class="editor-actions">
                     <span v-if="hasUnsavedChanges">有未保存的修改</span>
                     <ElButton native-type="submit" :loading="isSaving" :disabled="isPublishing || isUploading">

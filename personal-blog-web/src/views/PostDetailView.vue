@@ -66,7 +66,7 @@ watch(
         <RouterLink v-for="tag in post.tags" :key="tag" class="text-link"
           :to="{ path: '/', query: { tag } }">#{{ tag }} </RouterLink>
       </p>
-      <MarkdownContent :source="post.body" />
+      <MarkdownContent :source="post.body" show-contents />
     </article>
     <p v-else class="notice" role="status">{{ message }}</p>
   </div>

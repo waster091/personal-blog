@@ -3,6 +3,9 @@
 import { computed, onMounted, watchEffect } from 'vue'
 import { RouterLink, RouterView } from 'vue-router'
 import { useAdminSession } from './composables/useAdminSession'
+import { useSiteUpdate } from './composables/useSiteUpdate'
+
+const { updateAvailable, refresh } = useSiteUpdate()
 
 const { currentUsername, checkSession } = useAdminSession()
 
@@ -28,7 +31,14 @@ onMounted(checkSession)
     </nav>
   </header>
 
+  <aside v-if="updateAvailable" class="container notice" aria-live="polite">
+    网站已更新。正在写文章时，可以先保存，再刷新页面。
+    <button type="button" @click="refresh">刷新页面</button>
+  </aside>
+
   <main>
-    <RouterView />
+    <RouterView v-slot="{ Component, route }">
+      <component :is="Component" :key="route.name === 'admin-edit-post' ? route.path : undefined" />
+    </RouterView>
   </main>
 </template>

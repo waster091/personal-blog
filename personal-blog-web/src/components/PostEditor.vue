@@ -2,6 +2,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import MarkdownContent from './MarkdownContent.vue'
+import WritingAssistant from './WritingAssistant.vue'
 
 // 把表单内容同步给新建页和编辑页，由它们负责保存文章。
 const title = defineModel<string>('title', { required: true })
@@ -105,5 +106,7 @@ async function uploadImage(event: Event) {
         <MarkdownContent :source="previewBody" />
       </section>
     </div>
+
+    <WritingAssistant v-model:title="title" v-model:body="body" v-model:tags="tags" />
   </div>
 </template>
