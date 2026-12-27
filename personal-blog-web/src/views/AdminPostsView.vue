@@ -1,8 +1,9 @@
-<!-- 后台文章列表页：管理草稿与已发布文章，支持批量添加和删除草稿。 -->
+<!-- 后台文章列表页：按标题和状态筛选文章，支持批量添加、发布、下架和删除。 -->
 <script setup lang="ts">
 import { formatPostDate } from '../formatPostDate'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { EditPen } from '@element-plus/icons-vue'
+import { ElInput } from 'element-plus/es/components/input/index'
 import { RouterLink } from 'vue-router'
 
 // 定义后台列表接口返回的每条文章摘要。
@@ -11,12 +12,46 @@ type PostSummary = {
   title: string
   updated_at: string | null
   status: 'draft' | 'published'
+  has_revision: boolean
 }
+
+type PostFilter = 'all' | PostSummary['status'] | 'revision'
+type BatchPostAction = 'delete' | 'publish' | 'unpublish'
 
 // 保存文章列表、加载状态和错误提示。
 const posts = ref<PostSummary[]>([])
 const isLoading = ref(true)
 const errorMessage = ref('')
+
+// 在已加载的列表里同时按标题和状态筛选。
+const titleQuery = ref('')
+const statusFilter = ref<PostFilter>('all')
+const visiblePosts = computed(() => {
+  const title = titleQuery.value.trim().toLowerCase()
+  return posts.value.filter(post => {
+    const matchesStatus = statusFilter.value === 'revision'
+      ? post.status === 'published' && post.has_revision
+      : statusFilter.value === 'all' || post.status === statusFilter.value
+    return matchesStatus && post.title.toLowerCase().includes(title)
+  })
+})
+
+// 草稿可以发布或删除，已发布文章可以下架。切换筛选时取消原来的勾选。
+const selectedPostIds = ref<number[]>([])
+const selectedPosts = computed(() => {
+  const ids = new Set(selectedPostIds.value)
+  return visiblePosts.value.filter(post => ids.has(post.id))
+})
+const selectedDraftIds = computed(() =>
+  selectedPosts.value.filter(post => post.status === 'draft').map(post => post.id),
+)
+const selectedPublishedIds = computed(() =>
+  selectedPosts.value.filter(post => post.status === 'published').map(post => post.id),
+)
+
+watch([titleQuery, statusFilter], () => {
+  selectedPostIds.value = []
+})
 
 // 进入页面时向 FastAPI 读取文章列表，并处理未登录的情况。
 async function loadPosts() {
@@ -34,8 +69,8 @@ async function loadPosts() {
     }
 
     posts.value = await response.json()
-    const availableIds = new Set(posts.value.filter(post => post.status === 'draft').map(post => post.id))
-    selectedDraftIds.value = selectedDraftIds.value.filter(id => availableIds.has(id))
+    const availableIds = new Set(visiblePosts.value.map(post => post.id))
+    selectedPostIds.value = selectedPostIds.value.filter(id => availableIds.has(id))
   } catch (error) {
     errorMessage.value = '文章列表加载失败，请检查后端终端。'
     console.error(error)
@@ -75,7 +110,7 @@ async function deleteDraft(post: PostSummary) {
 
     // 后端确认删除成功后，保留列表中其他文章。
     posts.value = posts.value.filter((item) => item.id !== post.id)
-    selectedDraftIds.value = selectedDraftIds.value.filter(id => id !== post.id)
+    selectedPostIds.value = selectedPostIds.value.filter(id => id !== post.id)
   } catch {
     deleteErrorMessage.value = '连接后端失败，请检查本地后端是否在运行。'
   } finally {
@@ -116,6 +151,7 @@ async function unpublishPost(post: PostSummary) {
     }
 
     // 下架时可能把修改稿的标题带入草稿，重新读取列表可拿到最新标题和状态。
+    selectedPostIds.value = selectedPostIds.value.filter(id => id !== post.id)
     await loadPosts()
   } catch {
     unpublishErrorMessage.value = '连接后端失败，请稍后重试。'
@@ -123,15 +159,15 @@ async function unpublishPost(post: PostSummary) {
     unpublishingPostId.value = null
   }
 }
-// 批量添加按每行一个标题创建空白草稿，勾选只适用于草稿。
+// 记录批量操作状态，避免重复提交或同时发起另一次修改。
 const batchTitles = ref('')
-const selectedDraftIds = ref<number[]>([])
-const batchAction = ref<'create' | 'delete' | null>(null)
+const batchAction = ref<'create' | BatchPostAction | null>(null)
 const batchMessage = ref('')
 const isChangingPosts = computed(() =>
   batchAction.value !== null || deletingPostId.value !== null || unpublishingPostId.value !== null,
 )
 
+// 批量添加时，每行文字创建一篇空白草稿。
 async function createDrafts() {
   if (isChangingPosts.value) return
   const titles = batchTitles.value.split(/\r?\n/).map(title => title.trim()).filter(Boolean)
@@ -153,7 +189,7 @@ async function createDrafts() {
       return
     }
 
-    const result: { items: PostSummary[] } = await response.json()
+    const result: { items: { id: number }[] } = await response.json()
     batchTitles.value = ''
     batchMessage.value = `已添加 ${result.items.length} 篇草稿。`
     await loadPosts()
@@ -164,40 +200,56 @@ async function createDrafts() {
   }
 }
 
-async function deleteSelectedDrafts() {
-  const ids = [...selectedDraftIds.value]
+// 同一套提交流程处理批量发布、下架和删除，每次只提交符合条件的选中项。
+const batchActionDetails = {
+  delete: { label: '删除', item: '草稿', consequence: '删除后无法从后台恢复。' },
+  publish: { label: '发布', item: '草稿', consequence: '发布后访客可以查看。' },
+  unpublish: { label: '下架', item: '已发布文章', consequence: '下架后文章将回到草稿。' },
+}
+
+async function applyBatchAction(action: BatchPostAction) {
+  const ids = action === 'unpublish' ? selectedPublishedIds.value : selectedDraftIds.value
   if (isChangingPosts.value || ids.length === 0) return
+
+  const { label, item, consequence } = batchActionDetails[action]
   if (ids.length > 100) {
-    batchMessage.value = '一次最多删除 100 篇草稿。'
+    batchMessage.value = `一次最多${label} 100 篇文章。`
     return
   }
-  if (!window.confirm(`确定删除选中的 ${ids.length} 篇草稿吗？`)) return
+  if (!window.confirm(`确定${label}选中的 ${ids.length} 篇${item}吗？${consequence}`)) return
 
-  batchAction.value = 'delete'
+  batchAction.value = action
   batchMessage.value = ''
   try {
-    const response = await fetch('/api/admin/posts/batch-delete', {
+    const response = await fetch(`/api/admin/posts/batch-${action}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids }),
     })
     if (response.status === 409) {
-      batchMessage.value = '部分草稿状态已变化，整批未删除。请重新核对列表。'
+      batchMessage.value = `部分文章状态已变化，整批未${label}。请核对列表后重新选择。`
+      selectedPostIds.value = []
       await loadPosts()
       return
     }
     if (!response.ok) {
-      batchMessage.value = response.status === 401 ? '登录已失效，请重新登录。' : '批量删除失败。'
+      batchMessage.value = response.status === 401 ? '登录已失效，请重新登录。' : `批量${label}失败。`
       return
     }
 
     const result: { ids: number[] } = await response.json()
-    const deletedIds = new Set(result.ids)
-    posts.value = posts.value.filter(post => !deletedIds.has(post.id))
-    selectedDraftIds.value = []
-    batchMessage.value = `已删除 ${result.ids.length} 篇草稿。`
+    const changedIds = new Set(result.ids)
+    selectedPostIds.value = selectedPostIds.value.filter(id => !changedIds.has(id))
+
+    // 删除后直接移除对应行，发布或下架后重新读取最新的标题和状态。
+    if (action === 'delete') {
+      posts.value = posts.value.filter(post => !changedIds.has(post.id))
+    } else {
+      await loadPosts()
+    }
+    batchMessage.value = `已${label} ${result.ids.length} 篇${item}。`
   } catch {
-    batchMessage.value = '未能确认删除结果，请刷新列表后确认。'
+    batchMessage.value = `未能确认${label}结果，请刷新列表后确认。`
   } finally {
     batchAction.value = null
   }
@@ -215,20 +267,44 @@ onMounted(loadPosts)
       </RouterLink>
     </div>
 
-    <!-- 管理员可以批量创建空白草稿，或删除已经勾选的草稿。 -->
-    <div v-if="!isLoading && !errorMessage" class="editor-actions">
-      <details>
-        <summary>批量添加</summary>
-        <form @submit.prevent="createDrafts">
-          <label for="batch-titles">每行输入一个草稿标题</label>
-          <textarea id="batch-titles" v-model="batchTitles" rows="4" :disabled="isChangingPosts"></textarea>
-          <button type="submit" :disabled="isChangingPosts">添加草稿</button>
-        </form>
-      </details>
-      <button v-if="selectedDraftIds.length" type="button" :disabled="isChangingPosts"
-        @click="deleteSelectedDrafts">
-        批量删除（{{ selectedDraftIds.length }}）
-      </button>
+    <!-- 搜索和状态筛选都针对当前后台文章列表。 -->
+    <div v-if="!isLoading && !errorMessage">
+      <div class="editor-actions admin-post-controls">
+        <ElInput v-model="titleQuery" class="search-field" clearable
+          aria-label="搜索文章标题" placeholder="搜索文章标题…" :disabled="isChangingPosts" />
+        <select v-model="statusFilter" class="admin-status-filter" aria-label="按文章状态筛选"
+          :disabled="isChangingPosts">
+          <option value="all">全部文章</option>
+          <option value="draft">草稿</option>
+          <option value="published">已发布</option>
+          <option value="revision">有待发布修改</option>
+        </select>
+      </div>
+
+      <!-- 始终展示批量操作入口，并用数量标明各按钮会处理哪些选中项。 -->
+      <div class="editor-actions admin-post-controls" role="group" aria-label="批量操作">
+        <details>
+          <summary>批量添加</summary>
+          <form @submit.prevent="createDrafts">
+            <label for="batch-titles">每行输入一个草稿标题</label>
+            <textarea id="batch-titles" v-model="batchTitles" rows="4" :disabled="isChangingPosts"></textarea>
+            <button type="submit" :disabled="isChangingPosts">添加草稿</button>
+          </form>
+        </details>
+        <button type="button" :disabled="isChangingPosts || !selectedDraftIds.length"
+          @click="applyBatchAction('publish')">
+          批量发布（{{ selectedDraftIds.length }}）
+        </button>
+        <button type="button" :disabled="isChangingPosts || !selectedPublishedIds.length"
+          @click="applyBatchAction('unpublish')">
+          批量下架（{{ selectedPublishedIds.length }}）
+        </button>
+        <button type="button" :disabled="isChangingPosts || !selectedDraftIds.length"
+          @click="applyBatchAction('delete')">
+          批量删除（{{ selectedDraftIds.length }}）
+        </button>
+        <span aria-live="polite">已选 {{ selectedPosts.length }} 篇</span>
+      </div>
     </div>
     <p v-if="batchMessage" class="notice" role="status">{{ batchMessage }}</p>
 
@@ -238,18 +314,22 @@ onMounted(loadPosts)
       <p role="status">{{ errorMessage }}</p>
       <RouterLink class="write-link" to="/admin/login">管理员登录</RouterLink>
     </div>
-    <p v-else-if="!posts.length" class="notice">还没有文章。</p>
+    <p v-else-if="!visiblePosts.length" class="notice">
+      {{ posts.length ? '没有符合条件的文章。' : '还没有文章。' }}
+    </p>
     <ul v-else class="post-table paper">
-      <li v-for="post in posts" :key="post.id">
+      <li v-for="post in visiblePosts" :key="post.id">
         <div>
-          <input v-if="post.status === 'draft'" v-model="selectedDraftIds" type="checkbox"
-            :value="post.id" :aria-label="`选择草稿 ${post.title}`" :disabled="isChangingPosts" />
+          <input v-model="selectedPostIds" type="checkbox" :value="post.id"
+            :aria-label="`选择${post.status === 'draft' ? '草稿' : '文章'} ${post.title}`"
+            :disabled="isChangingPosts" />
           <span class="state" :class="{ published: post.status === 'published' }">
             {{ post.status === 'draft' ? '草稿' : '已发布' }}
           </span>
         </div>
         <div>
           <RouterLink class="row-title" :to="`/admin/posts/${post.id}/edit`">{{ post.title }}</RouterLink>
+          <span v-if="post.status === 'published' && post.has_revision" class="state">待发布修改</span>
           <small v-if="post.updated_at">最后修改 <time :datetime="post.updated_at">{{ formatPostDate(post.updated_at) }}</time></small>
         </div>
         <div class="row-actions">
@@ -276,3 +356,21 @@ onMounted(loadPosts)
     <p v-if="unpublishErrorMessage" class="notice" role="alert">{{ unpublishErrorMessage }}</p>
   </section>
 </template>
+
+<style scoped>
+/* 筛选和批量按钮靠左排列，空间不足时换到下一行。 */
+.admin-post-controls {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+}
+
+.admin-status-filter {
+  min-height: 38px;
+  padding-inline: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--el-border-radius-base);
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
+</style>

@@ -215,8 +215,33 @@ class DraftBatchRequest(BaseModel):
     drafts: list[DraftRequest] = Field(min_length=1, max_length=50)
 
 
-class DeleteDraftsRequest(BaseModel):
+# 批量发布、下架和删除沿用相同的文章编号范围。
+class BatchPostIdsRequest(BaseModel):
     ids: list[int] = Field(min_length=1, max_length=100)
+
+
+# 去重并校验编号，避免重复处理同一篇文章。
+def get_batch_post_ids(batch: BatchPostIdsRequest) -> list[int]:
+    post_ids = sorted(set(batch.ids))
+    if any(post_id < 1 or post_id > 2_147_483_647 for post_id in post_ids):
+        raise HTTPException(status_code=422, detail="文章编号无效")
+    return post_ids
+
+
+# 按编号顺序锁住整批文章，全部符合要求后才允许修改。
+def lock_batch_posts(connection, post_ids: list[int], status: str, conflict_detail: str):
+    locked = connection.execute(
+        """
+        SELECT id
+        FROM posts
+        WHERE id = ANY(%s) AND status = %s
+        ORDER BY id
+        FOR UPDATE
+        """,
+        (post_ids, status),
+    ).fetchall()
+    if len(locked) != len(post_ids):
+        raise HTTPException(status_code=409, detail=conflict_detail)
 
 
 # 新建单篇和批量新建共用标题校验与草稿写入。
@@ -251,18 +276,12 @@ def create_drafts(batch: DraftBatchRequest, _admin: dict = Depends(get_current_a
 
 # 批量删除只匹配草稿，发现编号失效或文章已发布时回滚整批。
 @app.post("/api/admin/posts/batch-delete")
-def delete_drafts(batch: DeleteDraftsRequest, _admin: dict = Depends(get_current_admin)):
-    post_ids = sorted(set(batch.ids))
-    if any(post_id < 1 or post_id > 2_147_483_647 for post_id in post_ids):
-        raise HTTPException(status_code=422, detail="草稿编号无效")
+def delete_drafts(batch: BatchPostIdsRequest, _admin: dict = Depends(get_current_admin)):
+    post_ids = get_batch_post_ids(batch)
 
     with connect_db() as connection:
-        deleted = connection.execute(
-            "DELETE FROM posts WHERE id = ANY(%s) AND status = 'draft' RETURNING id",
-            (post_ids,),
-        ).fetchall()
-        if len(deleted) != len(post_ids):
-            raise HTTPException(status_code=409, detail="部分草稿已删除或状态已变化，整批未删除")
+        lock_batch_posts(connection, post_ids, "draft", "部分草稿已删除或状态已变化，整批未删除")
+        connection.execute("DELETE FROM posts WHERE id = ANY(%s)", (post_ids,))
 
     return {"ids": post_ids}
 
@@ -363,14 +382,32 @@ def save_post_edits(
 @app.get("/api/admin/posts")
 def list_admin_posts(_admin: dict = Depends(get_current_admin)):
     with connect_db() as connection:
-        # 列表只需要编号、标题和状态，正文由详情接口单独读取。
+        # 加上是否有待发布修改，让后台可以直接筛选，不必逐篇读取正文。
         return connection.execute(
             """
-            SELECT id, title, status, updated_at
-            FROM posts
-            ORDER BY id DESC
+            SELECT p.id, p.title, p.status, p.updated_at,
+                   EXISTS (
+                       SELECT 1 FROM post_revisions AS r WHERE r.post_id = p.id
+                   ) AS has_revision
+            FROM posts AS p
+            ORDER BY p.id DESC
             """
         ).fetchall()
+
+
+# 单篇和批量发布共用同一条更新语句，保留已有的首次发布时间。
+def publish_drafts_by_ids(connection, post_ids: list[int]):
+    return connection.execute(
+        """
+        UPDATE posts
+        SET status = 'published',
+            published_at = COALESCE(published_at, NOW()),
+            updated_at = NOW()
+        WHERE id = ANY(%s) AND status = 'draft'
+        RETURNING id, title, status
+        """,
+        (post_ids,),
+    ).fetchall()
 
 
 # 首次发布草稿：验证管理员会话，再发布数据库里已经保存的内容。
@@ -380,24 +417,23 @@ def publish_draft(
     _admin: dict = Depends(get_current_admin),
 ):
     with connect_db() as connection:
-        # 只发布仍处于草稿状态的文章，并返回更新后的状态。
-        published_post = connection.execute(
-            """
-            UPDATE posts
-            SET status = 'published',
-                published_at = COALESCE(published_at, NOW()),
-                updated_at = NOW()
-            WHERE id = %s AND status = 'draft'
-            RETURNING id, title, status
-            """,
-            (post_id,),
-        ).fetchone()
+        published = publish_drafts_by_ids(connection, [post_id])
 
-    # 编号不存在或文章已经发布时，不会更新任何一行。
-    if published_post is None:
+    if not published:
         raise HTTPException(status_code=404, detail="没有找到可发布的草稿")
 
-    return published_post
+    return published[0]
+
+
+# 批量发布只处理草稿。有一篇已发布或不存在时，整批保持原样。
+@app.post("/api/admin/posts/batch-publish")
+def batch_publish_drafts(batch: BatchPostIdsRequest, _admin: dict = Depends(get_current_admin)):
+    post_ids = get_batch_post_ids(batch)
+    with connect_db() as connection:
+        lock_batch_posts(connection, post_ids, "draft", "部分草稿已删除或状态已变化，整批未发布")
+        publish_drafts_by_ids(connection, post_ids)
+
+    return {"ids": post_ids}
 # 后台删除草稿接口：验证管理员身份，根据文章编号删除未发布的草稿。
 @app.delete("/api/admin/posts/{post_id}")
 def delete_draft(
@@ -421,6 +457,38 @@ def delete_draft(
 
     # with 正常结束后，数据库会提交删除，再把被删除的编号返回给前端。
     return {"id": deleted_post["id"]}
+# 单篇和批量下架共用同一流程，先转为草稿，再把已保存的修改带回去。
+def unpublish_posts_by_ids(connection, post_ids: list[int]):
+    unpublished = connection.execute(
+        """
+        UPDATE posts
+        SET status = 'draft', updated_at = NOW()
+        WHERE id = ANY(%s) AND status = 'published'
+        RETURNING id, status
+        """,
+        (post_ids,),
+    ).fetchall()
+
+    if unpublished:
+        # 只合并实际下架的文章的修改稿，其余文章继续保留原内容。
+        connection.execute(
+            """
+            WITH revisions AS (
+                DELETE FROM post_revisions
+                WHERE post_id = ANY(%s)
+                RETURNING post_id, title, body, tags
+            )
+            UPDATE posts AS p
+            SET title = r.title, body = r.body, tags = r.tags
+            FROM revisions AS r
+            WHERE p.id = r.post_id
+            """,
+            ([post["id"] for post in unpublished],),
+        )
+
+    return unpublished
+
+
 # 后台下架接口：检查管理员身份，把已发布文章转回草稿。
 @app.post("/api/admin/posts/{post_id}/unpublish")
 def unpublish_post(
@@ -428,34 +496,23 @@ def unpublish_post(
     _admin: dict = Depends(get_current_admin),
 ):
     with connect_db() as connection:
-        # 修改文章状态。UPDATE 会锁住这篇文章，直到事务结束。
-        post = connection.execute(
-            """
-            UPDATE posts
-            SET status = 'draft', updated_at = NOW()
-            WHERE id = %s AND status = 'published'
-            RETURNING id, status
-            """,
-            (post_id,),
-        ).fetchone()
+        unpublished = unpublish_posts_by_ids(connection, [post_id])
 
-        if post is None:
-            raise HTTPException(status_code=404, detail="没有找到可下架的文章")
+    if not unpublished:
+        raise HTTPException(status_code=404, detail="没有找到可下架的文章")
 
-        # 取出已经保存的修改稿，同时移除独立的修改稿记录。
-        revision = connection.execute(
-            "DELETE FROM post_revisions WHERE post_id = %s RETURNING title, body, tags",
-            (post_id,),
-        ).fetchone()
+    return unpublished[0]
 
-        # 有修改稿就用它接着编辑，否则保留文章原来的内容。
-        if revision is not None:
-            connection.execute(
-                "UPDATE posts SET title = %s, body = %s, tags = %s WHERE id = %s",
-                (revision["title"], revision["body"], revision["tags"], post_id),
-            )
 
-    return post
+# 批量下架只处理已发布文章，有一篇状态发生变化时整批回滚。
+@app.post("/api/admin/posts/batch-unpublish")
+def batch_unpublish_posts(batch: BatchPostIdsRequest, _admin: dict = Depends(get_current_admin)):
+    post_ids = get_batch_post_ids(batch)
+    with connect_db() as connection:
+        lock_batch_posts(connection, post_ids, "published", "部分文章已下架或状态已变化，整批未下架")
+        unpublish_posts_by_ids(connection, post_ids)
+
+    return {"ids": post_ids}
 # 发布文章更新：验证管理员会话，把已保存的修改稿应用到公开文章。
 @app.post("/api/admin/posts/{post_id}/publish-update")
 
