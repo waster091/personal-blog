@@ -12,6 +12,8 @@ const title = ref('')
 const body = ref('')
 const tags = ref('')
 const isSaving = ref(false)
+// 跟踪编辑器的图片上传状态，上传完成后才能保存草稿。
+const isUploading = ref(false)
 const savedPostId = ref<number | null>(null)
 // 记录发布是否正在进行，以及当前草稿是否已经发布成功。
 const isPublishing = ref(false)
@@ -26,7 +28,7 @@ const hasUnsavedChanges = computed(() =>
 useUnsavedChangesWarning(hasUnsavedChanges)
 // 把当前表单作为新草稿发送给 FastAPI。
 async function saveDraft() {
-  if (isSaving.value || savedPostId.value !== null) return
+  if (isSaving.value || isUploading.value || savedPostId.value !== null) return
 
   isSaving.value = true
   message.value = ''
@@ -71,7 +73,7 @@ async function saveDraft() {
 // 用首次保存时拿到的文章编号，发布数据库里的草稿。
 async function publishSavedDraft() {
   const postId = savedPostId.value
-  if (postId === null || isPublishing.value || isPublished.value) return
+  if (postId === null || isUploading.value || isPublishing.value || isPublished.value) return
 
   isPublishing.value = true
   message.value = ''
@@ -112,7 +114,7 @@ async function publishSavedDraft() {
       <h1>新建草稿</h1>
       <RouterLink class="text-link" to="/admin/login" target="_blank" rel="noopener">管理员登录</RouterLink>
       <!-- 未保存时显示保存按钮，发布成功后显示公开文章链接。 -->
-      <ElButton v-if="savedPostId === null" native-type="submit" type="primary" :loading="isSaving">
+      <ElButton v-if="savedPostId === null" native-type="submit" type="primary" :loading="isSaving" :disabled="isUploading">
         保存草稿
       </ElButton>
       <RouterLink v-else-if="isPublished" class="write-link" :to="`/post/${savedPostId}`">
@@ -120,7 +122,7 @@ async function publishSavedDraft() {
       </RouterLink>
       <template v-else>
         <!-- 已保存的草稿可以直接发布，也可以打开后继续编辑。 -->
-        <ElButton native-type="button" type="primary" :loading="isPublishing" :disabled="isPublishing"
+        <ElButton native-type="button" type="primary" :loading="isPublishing" :disabled="isUploading || isPublishing"
           @click="publishSavedDraft">
           发布
         </ElButton>
@@ -132,7 +134,7 @@ async function publishSavedDraft() {
     <p v-if="message" role="status">{{ message }}</p>
     <!-- 保存成功后锁定表单，通过编辑入口继续修改同一条记录。 -->
     <fieldset :disabled="isSaving || savedPostId !== null">
-      <PostEditor v-model:title="title" v-model:body="body" v-model:tags="tags" />
+      <PostEditor v-model:title="title" v-model:body="body" v-model:tags="tags" v-model:uploading="isUploading" />
     </fieldset>
   </form>
 </template>
