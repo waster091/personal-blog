@@ -79,12 +79,13 @@ async function loadDraft() {
 onMounted(loadDraft)
 // 记录保存进度和结果，和加载草稿时的提示分开。
 const isSaving = ref(false)
+const isUploading = ref(false)
 const saveMessage = ref('')
 
 // 把编辑后的标题和正文保存到当前草稿。
 async function saveDraft() {
     const currentDraft = draft.value
-    if (!currentDraft || isSaving.value || isPublishing.value || publishedPostId.value !== null) return
+    if (!currentDraft || isUploading.value || isDiscarding.value || isSaving.value || isPublishing.value || publishedPostId.value !== null) return
 
     isSaving.value = true
     saveMessage.value = ''
@@ -143,7 +144,7 @@ const publishMessage = ref('')
 // 发布数据库里已保存的草稿，成功后记录公开文章编号。
 async function publishDraft() {
     const currentDraft = draft.value
-    if (!currentDraft || hasUnsavedChanges.value || isSaving.value ||
+    if (!currentDraft || isUploading.value || isDiscarding.value || hasUnsavedChanges.value || isSaving.value ||
         isPublishing.value || publishedPostId.value !== null) return
 
     isPublishing.value = true
@@ -193,7 +194,7 @@ const isDiscarding = ref(false)
 // 删除已保存的修改稿，并把编辑器恢复到当前公开版。
 async function discardRevision() {
     const currentDraft = draft.value
-    if (!currentDraft?.has_revision || isDiscarding.value || isSaving.value || isPublishing.value) return
+    if (!currentDraft?.has_revision || isUploading.value || isDiscarding.value || isSaving.value || isPublishing.value) return
 
     if (!window.confirm('确定丢弃待发布修改吗？当前表单中未保存的输入也会清除。')) return
 
@@ -226,6 +227,7 @@ async function discardRevision() {
         draft.value = restoredDraft
         tags.value = restoredDraft.tags?.join(', ') ?? ''
         savedDraft.value = { ...restoredDraft }
+        saveMessage.value = '修改稿已丢弃，已恢复当前公开版。'
     } catch {
         saveMessage.value = '未能确认丢弃结果，请检查网络后重试。'
     } finally {
@@ -248,16 +250,16 @@ async function discardRevision() {
             <fieldset :disabled="isSaving || isPublishing || isDiscarding || publishedPostId !== null">
                 <div v-if="publishedPostId === null" class="editor-actions">
                     <span v-if="hasUnsavedChanges">有未保存的修改</span>
-                    <ElButton native-type="submit" :loading="isSaving" :disabled="isPublishing">
+                    <ElButton native-type="submit" :loading="isSaving" :disabled="isPublishing || isUploading">
                         {{ draft.status === 'published' ? '保存修改稿' : '保存草稿' }}
                     </ElButton>
-                    <ElButton type="primary" :loading="isPublishing" :disabled="hasUnsavedChanges || isSaving"
+                    <ElButton native-type="button" type="primary" :loading="isPublishing" :disabled="hasUnsavedChanges || isSaving || isUploading"
                         @click="publishDraft">
                         {{ draft.status === 'published' ? '发布更新' : '发布' }}
                     </ElButton>
                     <!-- 已发布文章有修改稿时，才显示丢弃按钮。 -->
                     <ElButton v-if="draft.status === 'published' && draft.has_revision" native-type="button"
-                        :loading="isDiscarding" @click="discardRevision">
+                        :loading="isDiscarding" :disabled="isUploading" @click="discardRevision">
                         丢弃待发布修改
                     </ElButton>
                 </div>
@@ -266,7 +268,7 @@ async function discardRevision() {
                     查看已发布文章 →
                 </RouterLink>
                 <!-- 再次编辑时清除上一次提交的结果。 -->
-                <PostEditor v-model:title="draft.title" v-model:body="draft.body" v-model:tags="tags"
+                <PostEditor v-model:title="draft.title" v-model:body="draft.body" v-model:tags="tags" v-model:uploading="isUploading"
                     @input="saveMessage = ''; publishMessage = ''" />
             </fieldset>
         </form>

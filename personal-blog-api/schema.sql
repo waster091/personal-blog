@@ -31,4 +31,13 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
     expires_at TIMESTAMPTZ NOT NULL
 );
 
+-- 同时支持新数据库和已运行的博客，已有记录的时间可以为空。
+ALTER TABLE posts
+    ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS tags TEXT[] NOT NULL DEFAULT '{}';
+
+ALTER TABLE post_revisions
+    ADD COLUMN IF NOT EXISTS tags TEXT[] NOT NULL DEFAULT '{}';
+
 COMMIT;

@@ -1,8 +1,9 @@
 import os
 import hashlib
+import logging
 import secrets
 import psycopg
-from fastapi import Cookie, FastAPI, HTTPException, Response,Depends,Request
+from fastapi import Cookie, FastAPI, HTTPException, Response, Depends, Request, Query
 from psycopg.rows import dict_row
 from pwdlib import PasswordHash
 from pydantic import BaseModel,Field
@@ -17,11 +18,12 @@ from urllib.request import Request as StorageRequest, urlopen
 
 from starlette.concurrency import run_in_threadpool
 app = FastAPI()
+logger = logging.getLogger("uvicorn.error")
 
 
 # 创建 PostgreSQL 连接：优先使用部署环境的配置，本地开发有默认值。
 def connect_db():
-    # 设置了云数据库连接地址时，优先连接 Neon。
+    # 设置了云数据库连接地址时，优先使用云数据库。
     database_url = os.getenv("DATABASE_URL")
     if database_url:
         return psycopg.connect(
@@ -42,12 +44,54 @@ def connect_db():
 
 
 @app.get("/api/posts")
-def list_posts():
+def list_posts(
+    page: int | None = Query(default=None, ge=1, le=1_000_000),
+    q: str = Query(default="", max_length=200),
+    tag: str = Query(default="", max_length=200),
+):
     with connect_db() as connection:
-        return connection.execute(
-            # 公开首页只列出已发布的文章。
-            "SELECT id, title, body FROM posts WHERE status = 'published' ORDER BY id"
+        # 保留旧版首页和其他调用者使用的数组响应。
+        if page is None:
+            return connection.execute(
+                """
+                SELECT id, title, body, published_at, tags
+                FROM posts WHERE status = 'published' ORDER BY id
+                """
+            ).fetchall()
+
+        # 统计数量和读取页面共用同一快照，避免并发发布时结果不一致。
+        connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        # 只查询当前页的摘要，详情接口再返回完整正文。
+        filters = """
+            status = 'published'
+            AND (%s = '' OR strpos(lower(title), lower(%s)) > 0
+                         OR strpos(lower(body), lower(%s)) > 0)
+            AND (%s = '' OR %s = ANY(tags))
+        """
+        keyword = q.strip()
+        args = (keyword, keyword, keyword, tag, tag)
+        total = connection.execute(
+            f"SELECT count(*) AS total FROM posts WHERE {filters}", args
+        ).fetchone()["total"]
+        page_size = 9
+        page = min(page, max(1, (total + page_size - 1) // page_size))
+        items = connection.execute(
+            rf"""
+            SELECT id, title, published_at, tags,
+                   left(btrim(regexp_replace(
+                       translate(regexp_replace(regexp_replace(body,
+                           '!?\[([^]]*)\]\([^)]+\)', '\1', 'g'),
+                           '^\s*(#{{1,6}}|[-*>])\s+', '', 'gn'), chr(96) || '*~', ''),
+                       '\s+', ' ', 'g')), 130) AS summary,
+                   char_length(regexp_replace(body, '\s+', '', 'g')) AS character_count
+            FROM posts WHERE {filters}
+            ORDER BY id
+            LIMIT %s OFFSET %s
+            """,
+            (*args, page_size, (page - 1) * page_size),
         ).fetchall()
+
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
 @app.get("/api/posts/{post_id}")
@@ -55,7 +99,7 @@ def get_post(post_id: int):
     with connect_db() as connection:
         post = connection.execute(
             # 即使访客知道文章编号，公开详情接口也只返回已发布的文章。
-            "SELECT id, title, body FROM posts WHERE id = %s AND status = 'published'",
+            "SELECT id, title, body, published_at, tags FROM posts WHERE id = %s AND status = 'published'",
             (post_id,),
         ).fetchone()
 
@@ -164,28 +208,64 @@ def logout_admin(
 class DraftRequest(BaseModel):
     title: str = Field(max_length=200)
     body: str = ""
+    tags: list[str] | None = None
+
+
+class DraftBatchRequest(BaseModel):
+    drafts: list[DraftRequest] = Field(min_length=1, max_length=50)
+
+
+class DeleteDraftsRequest(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=100)
+
+
+# 新建单篇和批量新建共用标题校验与草稿写入。
+def insert_draft(connection, draft: DraftRequest):
+    title = draft.title.strip()
+    if not title:
+        raise HTTPException(status_code=422, detail="请输入文章标题")
+
+    return connection.execute(
+        """
+        INSERT INTO posts (title, body, status, updated_at, tags)
+        VALUES (%s, %s, 'draft', NOW(), %s)
+        RETURNING id, title, status
+        """,
+        (title, draft.body, draft.tags or []),
+    ).fetchone()
 
 
 # 保存新草稿：先验证管理员会话，再写入文章表。
 @app.post("/api/admin/posts", status_code=201)
 def create_draft(draft: DraftRequest, _admin: dict = Depends(get_current_admin)):
-    # 去掉标题两端的空白，避免把一串空格存成标题。
-    title = draft.title.strip()
-    if not title:
-        raise HTTPException(status_code=422, detail="请输入文章标题")
-
-    # 由后端指定 draft 状态，保存成功后返回新文章的编号。
     with connect_db() as connection:
-        post = connection.execute(
-            """
-            INSERT INTO posts (title, body, status, updated_at)
-            VALUES (%s, %s, 'draft', NOW())
-            RETURNING id, title, status
-            """,
-            (title, draft.body),
-        ).fetchone()
+        return insert_draft(connection, draft)
 
-    return post
+
+# 批量添加只创建草稿，任意一篇写入失败会回滚整批。
+@app.post("/api/admin/posts/batch", status_code=201)
+def create_drafts(batch: DraftBatchRequest, _admin: dict = Depends(get_current_admin)):
+    with connect_db() as connection:
+        return {"items": [insert_draft(connection, draft) for draft in batch.drafts]}
+
+
+# 批量删除只匹配草稿，发现编号失效或文章已发布时回滚整批。
+@app.post("/api/admin/posts/batch-delete")
+def delete_drafts(batch: DeleteDraftsRequest, _admin: dict = Depends(get_current_admin)):
+    post_ids = sorted(set(batch.ids))
+    if any(post_id < 1 or post_id > 2_147_483_647 for post_id in post_ids):
+        raise HTTPException(status_code=422, detail="草稿编号无效")
+
+    with connect_db() as connection:
+        deleted = connection.execute(
+            "DELETE FROM posts WHERE id = ANY(%s) AND status = 'draft' RETURNING id",
+            (post_ids,),
+        ).fetchall()
+        if len(deleted) != len(post_ids):
+            raise HTTPException(status_code=409, detail="部分草稿已删除或状态已变化，整批未删除")
+
+    return {"ids": post_ids}
+
 
 # 读取后台编辑内容：优先返回修改稿，没有修改稿时返回文章当前内容。
 @app.get("/api/admin/posts/{post_id}")
@@ -198,6 +278,7 @@ def get_editable_post(post_id: int, _admin: dict = Depends(get_current_admin)):
                 p.id,
                 COALESCE(r.title, p.title) AS title,
                 COALESCE(r.body, p.body) AS body,
+                COALESCE(r.tags, p.tags) AS tags,
                 p.status,
                 (r.post_id IS NOT NULL) AS has_revision
             FROM posts AS p
@@ -226,30 +307,45 @@ def save_post_edits(
     with connect_db() as connection:
         # 读取文章状态并锁定这一行，避免保存途中被另一个请求发布。
         post = connection.execute(
-            "SELECT status FROM posts WHERE id = %s FOR UPDATE",
+            "SELECT status, tags FROM posts WHERE id = %s FOR UPDATE",
             (post_id,),
         ).fetchone()
 
         if post is None:
             raise HTTPException(status_code=404, detail="没有找到这篇文章")
 
+        # 旧版编辑器省略标签时，保留已有标签。
+        tags = draft.tags
+        if tags is None:
+            tags = post["tags"]
+            if post["status"] == "published":
+                revision = connection.execute(
+                    "SELECT tags FROM post_revisions WHERE post_id = %s",
+                    (post_id,),
+                ).fetchone()
+                if revision is not None:
+                    tags = revision["tags"]
+
         if post["status"] == "draft":
             # 尚未发布，可以直接保存到文章表。
             connection.execute(
-                "UPDATE posts SET title = %s, body = %s, updated_at = NOW() WHERE id = %s",
-                (title, draft.body, post_id),
+                "UPDATE posts SET title = %s, body = %s, tags = %s, updated_at = NOW() WHERE id = %s",
+                (title, draft.body, tags, post_id),
             )
         else:
             # 首次保存时新建修改稿，以后保存时更新同一份修改稿。
             connection.execute(
                 """
-                INSERT INTO post_revisions (post_id, title, body)
-                VALUES (%s, %s, %s)
+                INSERT INTO post_revisions (post_id, title, body, tags)
+                VALUES (%s, %s, %s, %s)
                 ON CONFLICT (post_id) DO UPDATE
-                SET title = EXCLUDED.title, body = EXCLUDED.body,
-                UPDATE posts SET updated_at = NOW() WHERE id = %s,
+                SET title = EXCLUDED.title, body = EXCLUDED.body, tags = EXCLUDED.tags
                 """,
-                (post_id, title, draft.body, post_id),
+                (post_id, title, draft.body, tags),
+            )
+            connection.execute(
+                "UPDATE posts SET updated_at = NOW() WHERE id = %s",
+                (post_id,),
             )
 
     # 数据库提交成功后，返回刚保存的编辑内容。
@@ -257,6 +353,7 @@ def save_post_edits(
         "id": post_id,
         "title": title,
         "body": draft.body,
+        "tags": tags,
         "status": post["status"],
         # 已发布文章保存成功后，数据库中就有一份修改稿。
         "has_revision": post["status"] == "published",
@@ -269,7 +366,7 @@ def list_admin_posts(_admin: dict = Depends(get_current_admin)):
         # 列表只需要编号、标题和状态，正文由详情接口单独读取。
         return connection.execute(
             """
-            SELECT id, title, status
+            SELECT id, title, status, updated_at
             FROM posts
             ORDER BY id DESC
             """
@@ -347,15 +444,15 @@ def unpublish_post(
 
         # 取出已经保存的修改稿，同时移除独立的修改稿记录。
         revision = connection.execute(
-            "DELETE FROM post_revisions WHERE post_id = %s RETURNING title, body",
+            "DELETE FROM post_revisions WHERE post_id = %s RETURNING title, body, tags",
             (post_id,),
         ).fetchone()
 
         # 有修改稿就用它接着编辑，否则保留文章原来的内容。
         if revision is not None:
             connection.execute(
-                "UPDATE posts SET title = %s, body = %s WHERE id = %s",
-                (revision["title"], revision["body"], post_id),
+                "UPDATE posts SET title = %s, body = %s, tags = %s WHERE id = %s",
+                (revision["title"], revision["body"], revision["tags"], post_id),
             )
 
     return post
@@ -378,7 +475,7 @@ def publish_post_update(
 
         # 取出待发布的标题和正文，并删除这份修改稿。
         revision = connection.execute(
-            "DELETE FROM post_revisions WHERE post_id = %s RETURNING title, body",
+            "DELETE FROM post_revisions WHERE post_id = %s RETURNING title, body, tags",
             (post_id,),
         ).fetchone()
 
@@ -391,11 +488,12 @@ def publish_post_update(
             UPDATE posts
             SET title = %s,
             body = %s,
+            tags = %s,
             updated_at = NOW()
             WHERE id = %s
-            RETURNING id, title, body, status
+            RETURNING id, title, body, status, tags
             """,
-            (revision["title"], revision["body"], post_id),
+            (revision["title"], revision["body"], revision["tags"], post_id),
         ).fetchone()
 
     return updated_post
@@ -409,7 +507,7 @@ def discard_post_revision(
         # 先锁定已发布的文章，与保存、发布更新和下架使用同一行锁。
         post = connection.execute(
             """
-            SELECT id, title, body, status
+            SELECT id, title, body, status, tags
             FROM posts
             WHERE id = %s AND status = 'published'
             FOR UPDATE
@@ -421,10 +519,15 @@ def discard_post_revision(
             raise HTTPException(status_code=404, detail="没有找到已发布的文章")
 
         # 删除这篇文章的修改稿。如果修改稿已被删除，继续返回公开版。
-        connection.execute(
+        deleted_revision = connection.execute(
             "DELETE FROM post_revisions WHERE post_id = %s",
             (post_id,),
         )
+        if deleted_revision.rowcount:
+            connection.execute(
+                "UPDATE posts SET updated_at = NOW() WHERE id = %s",
+                (post_id,),
+            )
 
     # 数据库提交后，把公开版交给前端恢复编辑器内容。
     return post
@@ -476,10 +579,15 @@ def request_storage(
         with urlopen(request, timeout=15) as response:
             return response.read(MAX_IMAGE_SIZE + 1)
     except HTTPError as error:
+        # 记录上游状态和操作，方便在 Render 中排查，避免记录请求头或密钥。
+        logger.warning("Supabase Storage %s HTTP %s", request.get_method(), error.code)
+        error.close()
         if data is None and error.code == 404:
             raise HTTPException(status_code=404, detail="图片不存在") from None
         raise HTTPException(status_code=502, detail="图片存储请求失败") from None
-    except (URLError, OSError):
+    except (URLError, OSError) as error:
+        logger.warning("Supabase Storage %s connection error: %s",
+                       request.get_method(), type(error).__name__)
         raise HTTPException(status_code=502, detail="暂时无法连接图片存储") from None
 
 

@@ -10,7 +10,8 @@ const body = defineModel<string>('body', { required: true })
 
 // 记录上传进度和错误，上传期间禁止重复选择文件。
 const maxImageSize = 5 * 1024 * 1024
-const isUploading = ref(false)
+// 将上传状态同步给父页面，让保存、发布和丢弃都能等待上传结束。
+const isUploading = defineModel<boolean>('uploading', { required: true })
 const uploadError = ref('')
 
 // 只替换预览里的图片地址，让管理员能看到尚未发布的配图。

@@ -12,6 +12,9 @@ const title = ref('')
 const body = ref('')
 const tags = ref('')
 const isSaving = ref(false)
+const isUploading = ref(false)
+const isPublishing = ref(false)
+const isPublished = ref(false)
 const savedPostId = ref<number | null>(null)
 const message = ref('')
 // 首次保存前，只要标题或正文有输入，就提醒用户先保存。
@@ -23,7 +26,7 @@ const hasUnsavedChanges = computed(() =>
 useUnsavedChangesWarning(hasUnsavedChanges)
 // 把当前表单作为新草稿发送给 FastAPI。
 async function saveDraft() {
-    if (isSaving.value || savedPostId.value !== null) return
+    if (isSaving.value || isUploading.value || savedPostId.value !== null) return
 
     isSaving.value = true
     message.value = ''
@@ -65,6 +68,30 @@ async function saveDraft() {
         isSaving.value = false
     }
 }
+// 草稿保存成功后，使用返回的编号直接发布当前文章。
+async function publishSavedDraft() {
+    const postId = savedPostId.value
+    if (postId === null || isUploading.value || isPublishing.value || isPublished.value) return
+
+    isPublishing.value = true
+    message.value = ''
+    try {
+        const response = await fetch(`/api/admin/posts/${postId}/publish`, { method: 'POST' })
+        if (!response.ok) {
+            message.value = response.status === 401
+                ? '登录已失效，请重新登录后再发布。'
+                : '发布失败，请到文章管理确认草稿状态。'
+            return
+        }
+
+        isPublished.value = true
+        message.value = '文章已发布。'
+    } catch {
+        message.value = '未能确认发布结果，请到文章管理查看状态。'
+    } finally {
+        isPublishing.value = false
+    }
+}
 </script>
 
 <template>
@@ -72,15 +99,24 @@ async function saveDraft() {
     <div class="workspace-bar">
       <h1>新建草稿</h1>
       <RouterLink class="text-link" to="/admin/login" target="_blank" rel="noopener">管理员登录</RouterLink>
-      <RouterLink v-if="savedPostId !== null" class="write-link" :to="`/admin/posts/${savedPostId}/edit`">
-        打开草稿
+      <!-- 保存后留在原页面发布，发布成功后可以直接查看公开文章。 -->
+      <ElButton v-if="savedPostId === null" native-type="submit" type="primary"
+        :loading="isSaving" :disabled="isUploading">保存草稿</ElButton>
+      <RouterLink v-else-if="isPublished" class="write-link" :to="`/post/${savedPostId}`">
+        查看文章
       </RouterLink>
-      <ElButton v-else native-type="submit" type="primary" :loading="isSaving">保存草稿</ElButton>
+      <template v-else>
+        <ElButton native-type="button" type="primary" :loading="isPublishing"
+          :disabled="isUploading || isPublishing" @click="publishSavedDraft">发布</ElButton>
+        <RouterLink v-if="!isPublishing" class="write-link" :to="`/admin/posts/${savedPostId}/edit`">
+          打开草稿
+        </RouterLink>
+      </template>
     </div>
     <p v-if="message" role="status">{{ message }}</p>
     <!-- 保存成功后锁定表单，通过编辑入口继续修改同一条记录。 -->
     <fieldset :disabled="isSaving || savedPostId !== null">
-      <PostEditor v-model:title="title" v-model:body="body" v-model:tags="tags" />
+      <PostEditor v-model:title="title" v-model:body="body" v-model:tags="tags" v-model:uploading="isUploading" />
     </fieldset>
   </form>
 </template>
