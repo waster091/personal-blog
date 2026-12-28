@@ -38,6 +38,50 @@
 - [ ] 在后台点击 AI 写作助手，分别采纳标题、摘要和标签。摘要会作为开头段落插入正文，标签会合并到已有输入。确认应用建议后仍可以手动编辑和保存。
 - [ ] 首次部署本功能后保留一个已载入新版的标签页。下一次部署成功后，切回旧标签页或等待约一分钟，应出现「网站已更新」。保存正在写的内容后，点击刷新并确认提示消失。
 
+## 本轮测试与恢复演练
+
+### 推送前更新数据库
+
+在正在运行博客的 Supabase 项目里重新执行 `personal-blog-api/schema.sql`。本轮新增 `edit_version` 和 `create_request_id`，分别用于发现旧版本保存和识别重复的首次保存请求。脚本可以重复执行，完成后再推送代码。本地连接不同的数据库时，也需要更新其结构。
+
+### 在隔离的本地 PostgreSQL 跑自动测试
+
+在 pgAdmin 新建本地数据库，例如 `blog_verify`。测试会在该库里建立随机命名的 schema（放测试表的独立空间），结束后删除它们。连接串格式为 `postgresql://用户:密码@127.0.0.1:5432/blog_verify`。密码包含特殊字符时，使用 URL 编码。
+
+```powershell
+cd D:\personal-blog\personal-blog-api
+.\.venv\Scripts\python.exe -m pip install httpx
+$env:BLOG_TEST_DATABASE_URL = Read-Host '请输入本地测试库连接串' -MaskInput
+.\.venv\Scripts\python.exe -B -m unittest -v test_blog
+```
+
+结果应显示 7 项通过。测试覆盖访客不能读取草稿、回收站恢复、批量删除冲突、两页保存冲突、重复新建、修改稿发布、ZIP 往返验证和 DeepSeek 错误提示。DeepSeek 使用模拟响应，无需 API 密钥。
+
+### 把实际 ZIP 恢复到本地
+
+1. 在管理后台下载单篇文章或全站备份。另建一个本地空库，例如 `blog_restore`，连到该库并执行 `personal-blog-api/schema.sql`。
+2. 在后端终端执行下面的命令，把示例的下载路径改为你的 ZIP。恢复会保留文章编号、公开状态、回收站状态、标签和修改稿。站内图片恢复到指定文件夹，外链仍使用原地址。
+3. 启动后端后，打开 `http://127.0.0.1:8001/api/posts`，再用其中一篇的文章编号打开 `http://127.0.0.1:8001/post/文章编号`（若本地后端打包了前端）。如果使用单独的 Vue 开发服务器，让 Vite 代理到同一个后端端口。
+4. 要在恢复库登录后台，先在同一终端设置好 `DATABASE_URL`，再用 `create_admin.py` 创建本地管理员。ZIP 只备份文章和图片，管理员账号和登录会话需在目标库单独设置。图片目录只配在此次本地演练的终端。
+
+```powershell
+cd D:\personal-blog\personal-blog-api
+$env:BLOG_RESTORE_DATABASE_URL = Read-Host '请输入本地空恢复库连接串' -MaskInput
+$env:BLOG_LOCAL_IMAGES_DIR = Join-Path $env:TEMP 'personal-blog-restore-images'
+.\.venv\Scripts\python.exe restore_backup.py 'C:\路径\blog-backup.zip' --images-dir $env:BLOG_LOCAL_IMAGES_DIR
+# 恢复成功后，在同一个 PowerShell 窗口用该数据库和图片目录启动后端。
+$env:DATABASE_URL = $env:BLOG_RESTORE_DATABASE_URL
+.\.venv\Scripts\python.exe -m uvicorn main:app --port 8001
+```
+
+目标库已有文章时脚本会停止。备份清单里有缺图时，先补齐原图再导出。恢复中断后，同一备份可以复用已经写入的同内容图片；数据库写入会在失败时回滚。
+
+### 在新版页面手动复查
+
+- 打开同一篇测试草稿的两个标签页，再在 A 保存修改。用 B 修改并保存，确认 B 保留自己的输入，也能查看 A 保存的正文。核对后再把需要的内容合并入编辑器并保存。
+- 在管理后台顶部确认能找到「下载全站备份」。在新建和编辑页确认标题下方有「AI 写作助手」。输入几句测试文字并生成建议。
+- 首次保存网络重试可直接用自动测试验证。手动测试时，如果首次保存收到网络错误，保持同一表单继续点「保存草稿」，然后到文章管理确认同一请求只生成一篇。
+
 ## 实际遇到的问题
 
 本地测试时，FastAPI 连接 Neon 曾出现 ConnectionTimeout。

@@ -1,7 +1,14 @@
 // 本地草稿恢复：按管理员和文章编号保存未提交的表单，重新打开时由本人选择恢复。
 import { ref, watch, type Ref } from 'vue'
 
-type DraftText = { title: string; body: string; tags: string }
+type DraftText = {
+  title: string
+  body: string
+  tags: string
+  editVersion?: number
+  requestId?: string
+  requiresReview?: boolean
+}
 
 export function useLocalDraftRecovery(
   key: Readonly<Ref<string | null>>,
@@ -59,7 +66,15 @@ export function useLocalDraftRecovery(
             typeof copy.tags === 'string') {
             if (copy.title !== current.title || copy.body !== current.body || copy.tags !== current.tags) {
               pendingRaw = raw
-              pending.value = { title: copy.title, body: copy.body, tags: copy.tags }
+              // 继续使用当初编辑的版本与首次保存编号，刷新也能检测冲突和安全重试。
+              pending.value = {
+                title: copy.title,
+                body: copy.body,
+                tags: copy.tags,
+                editVersion: Number.isSafeInteger(copy.editVersion) ? copy.editVersion : undefined,
+                requiresReview: copy.requiresReview === true,
+                requestId: typeof copy.requestId === 'string' ? copy.requestId : undefined,
+              }
             } else {
               removeCopy(raw)
             }

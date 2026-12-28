@@ -37,7 +37,13 @@ ALTER TABLE posts
     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS tags TEXT[] NOT NULL DEFAULT '{}',
     -- 有删除时间的草稿留在回收站，清空时间即可恢复。
-    ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+    ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ,
+    -- 每次修改已保存内容或状态时递增，让打开旧版本的编辑器可以检测冲突。
+    ADD COLUMN IF NOT EXISTS edit_version INTEGER NOT NULL DEFAULT 1,
+    -- 同一次首次保存多次送达时，只创建一篇草稿。
+    ADD COLUMN IF NOT EXISTS create_request_id UUID;
+
+CREATE UNIQUE INDEX IF NOT EXISTS posts_create_request_id_key ON posts (create_request_id);
 
 ALTER TABLE post_revisions
     ADD COLUMN IF NOT EXISTS tags TEXT[] NOT NULL DEFAULT '{}';

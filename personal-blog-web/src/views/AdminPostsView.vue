@@ -281,6 +281,9 @@ onMounted(loadPosts)
   <section class="container workspace">
     <div class="workspace-bar">
       <h1>文章管理</h1>
+      <button v-if="!isLoading && !errorMessage" type="button" :disabled="exporting" @click="exportPosts()">
+        下载全站备份
+      </button>
       <RouterLink v-if="!isLoading && !errorMessage" class="write-link" to="/admin/posts/new">
         <EditPen aria-hidden="true" />新建草稿
       </RouterLink>
@@ -303,7 +306,6 @@ onMounted(loadPosts)
       <!-- 始终展示批量操作入口，并用数量标明各按钮会处理哪些选中项。 -->
       <div class="editor-actions admin-post-controls" role="group" aria-label="文章工具">
         <RouterLink class="text-link" to="/admin/trash">草稿回收站</RouterLink>
-        <button type="button" :disabled="exporting" @click="exportPosts()">下载全站备份</button>
         <details>
           <summary>批量添加</summary>
           <form @submit.prevent="createDrafts">

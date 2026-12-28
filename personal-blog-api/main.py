@@ -8,7 +8,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 import logging
 import secrets
 import psycopg
-from fastapi import Cookie, FastAPI, HTTPException, Response, Depends, Request, Query
+from fastapi import Cookie, FastAPI, Header, HTTPException, Response, Depends, Request, Query
 from psycopg.rows import dict_row
 from pwdlib import PasswordHash
 from pydantic import BaseModel,Field
@@ -216,6 +216,11 @@ class DraftRequest(BaseModel):
     tags: list[str] | None = None
 
 
+# 老版本客户端可以省略版本号，新编辑器会随更新请求发送它。
+class DraftUpdate(DraftRequest):
+    expected_version: int | None = Field(default=None, ge=1)
+
+
 class DraftBatchRequest(BaseModel):
     drafts: list[DraftRequest] = Field(min_length=1, max_length=50)
 
@@ -250,35 +255,60 @@ def lock_batch_posts(connection, post_ids: list[int], status: str, conflict_deta
 
 
 # 新建单篇和批量新建共用标题校验与草稿写入。
-def insert_draft(connection, draft: DraftRequest):
+def insert_draft(connection, draft: DraftRequest, request_id: UUID | None = None):
     title = draft.title.strip()
     if not title:
         raise HTTPException(status_code=422, detail="请输入文章标题")
 
     return connection.execute(
         """
-        INSERT INTO posts (title, body, status, updated_at, tags)
-        VALUES (%s, %s, 'draft', NOW(), %s)
-        RETURNING id, title, status
+        INSERT INTO posts (title, body, status, updated_at, tags, create_request_id)
+        VALUES (%s, %s, 'draft', NOW(), %s, %s)
+        ON CONFLICT (create_request_id) DO NOTHING
+        RETURNING id, title, status, body, tags, edit_version
         """,
-        (title, draft.body, draft.tags or []),
+        (title, draft.body, draft.tags or [], request_id),
     ).fetchone()
 
 
 # 保存新草稿：先验证管理员会话，再写入文章表。
 @app.post("/api/admin/posts", status_code=201)
-def create_draft(draft: DraftRequest, _admin: dict = Depends(get_current_admin)):
+def create_draft(
+    draft: DraftRequest,
+    _admin: dict = Depends(get_current_admin),
+    request_id: UUID | None = Header(default=None, alias="Idempotency-Key"),
+):
     with connect_db() as connection:
-        post = insert_draft(connection, draft)
-    # 原页继续编辑需要知道服务器确认保存的正文和标签。
-    return {**post, "body": draft.body, "tags": draft.tags or []}
+        post = insert_draft(connection, draft, request_id)
+        if post is not None:
+            return post
+
+        # 唯一索引会等待同编号的首次请求完成，再读取它的文章和当前编辑版本。
+        post = connection.execute(
+            """
+            SELECT p.id, p.status, p.deleted_at, p.edit_version,
+                   COALESCE(r.title, p.title) AS title,
+                   COALESCE(r.body, p.body) AS body,
+                   COALESCE(r.tags, p.tags) AS tags
+            FROM posts AS p LEFT JOIN post_revisions AS r ON r.post_id = p.id
+            WHERE p.create_request_id = %s
+            """,
+            (request_id,),
+        ).fetchone()
+        if post is None or post["deleted_at"] is not None:
+            raise HTTPException(status_code=409, detail="上一次保存的草稿当前不可编辑，请检查回收站")
+        post.pop("deleted_at")
+        return post
 
 
 # 批量添加只创建草稿，任意一篇写入失败会回滚整批。
 @app.post("/api/admin/posts/batch", status_code=201)
 def create_drafts(batch: DraftBatchRequest, _admin: dict = Depends(get_current_admin)):
     with connect_db() as connection:
-        return {"items": [insert_draft(connection, draft) for draft in batch.drafts]}
+        posts = [insert_draft(connection, draft) for draft in batch.drafts]
+        return {"items": [
+            {"id": post["id"], "title": post["title"], "status": post["status"]} for post in posts
+        ]}
 
 
 # 批量移入回收站前锁定全部草稿，有一篇不可删除就保持整批原样。
@@ -289,7 +319,7 @@ def delete_drafts(batch: BatchPostIdsRequest, _admin: dict = Depends(get_current
     with connect_db() as connection:
         lock_batch_posts(connection, post_ids, "draft", "部分草稿已删除或状态已变化，整批未删除")
         connection.execute(
-            "UPDATE posts SET deleted_at = NOW() WHERE id = ANY(%s)", (post_ids,)
+            "UPDATE posts SET deleted_at = NOW(), edit_version = edit_version + 1 WHERE id = ANY(%s)", (post_ids,)
         )
 
     return {"ids": post_ids}
@@ -308,6 +338,7 @@ def get_editable_post(post_id: int, _admin: dict = Depends(get_current_admin)):
                 COALESCE(r.body, p.body) AS body,
                 COALESCE(r.tags, p.tags) AS tags,
                 p.status,
+                p.edit_version,
                 (r.post_id IS NOT NULL) AS has_revision
             FROM posts AS p
             LEFT JOIN post_revisions AS r ON r.post_id = p.id
@@ -320,11 +351,20 @@ def get_editable_post(post_id: int, _admin: dict = Depends(get_current_admin)):
         raise HTTPException(status_code=404, detail="没有找到这篇文章")
 
     return post
+# 行锁内比较编辑器打开时的版本，拒绝覆盖其他标签页已经保存的内容。
+def check_edit_version(current_version: int, expected_version: int | None) -> None:
+    if expected_version is not None and current_version != expected_version:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "edit_conflict", "message": "服务器已有新版本，当前输入已保留"},
+        )
+
+
 # 保存后台编辑内容：未发布文章直接更新，已发布文章保存独立修改稿。
 @app.put("/api/admin/posts/{post_id}")
 def save_post_edits(
     post_id: int,
-    draft: DraftRequest,
+    draft: DraftUpdate,
     _admin: dict = Depends(get_current_admin),
 ):
     # 去掉标题首尾空格，拒绝空标题。
@@ -335,13 +375,14 @@ def save_post_edits(
     with connect_db() as connection:
         # 读取文章状态并锁定这一行，避免保存途中被另一个请求发布。
         post = connection.execute(
-            "SELECT status, tags FROM posts WHERE id = %s AND deleted_at IS NULL FOR UPDATE",
+            "SELECT status, tags, edit_version FROM posts WHERE id = %s AND deleted_at IS NULL FOR UPDATE",
             (post_id,),
         ).fetchone()
 
         if post is None:
             raise HTTPException(status_code=404, detail="没有找到这篇文章")
 
+        check_edit_version(post["edit_version"], draft.expected_version)
         # 旧版编辑器省略标签时，保留已有标签。
         tags = draft.tags
         if tags is None:
@@ -356,10 +397,15 @@ def save_post_edits(
 
         if post["status"] == "draft":
             # 尚未发布，可以直接保存到文章表。
-            connection.execute(
-                "UPDATE posts SET title = %s, body = %s, tags = %s, updated_at = NOW() WHERE id = %s",
+            version = connection.execute(
+                """
+                UPDATE posts
+                SET title = %s, body = %s, tags = %s,
+                    updated_at = NOW(), edit_version = edit_version + 1
+                WHERE id = %s RETURNING edit_version
+                """,
                 (title, draft.body, tags, post_id),
-            )
+            ).fetchone()["edit_version"]
         else:
             # 首次保存时新建修改稿，以后保存时更新同一份修改稿。
             connection.execute(
@@ -371,10 +417,13 @@ def save_post_edits(
                 """,
                 (post_id, title, draft.body, tags),
             )
-            connection.execute(
-                "UPDATE posts SET updated_at = NOW() WHERE id = %s",
+            version = connection.execute(
+                """
+                UPDATE posts SET updated_at = NOW(), edit_version = edit_version + 1
+                WHERE id = %s RETURNING edit_version
+                """,
                 (post_id,),
-            )
+            ).fetchone()["edit_version"]
 
     # 数据库提交成功后，返回刚保存的编辑内容。
     return {
@@ -383,6 +432,7 @@ def save_post_edits(
         "body": draft.body,
         "tags": tags,
         "status": post["status"],
+        "edit_version": version,
         # 已发布文章保存成功后，数据库中就有一份修改稿。
         "has_revision": post["status"] == "published",
     }
@@ -412,7 +462,7 @@ def publish_drafts_by_ids(connection, post_ids: list[int]):
         UPDATE posts
         SET status = 'published',
             published_at = COALESCE(published_at, NOW()),
-            updated_at = NOW()
+            updated_at = NOW(), edit_version = edit_version + 1
         WHERE id = ANY(%s) AND deleted_at IS NULL AND status = 'draft'
         RETURNING id, title, status
         """,
@@ -425,8 +475,16 @@ def publish_drafts_by_ids(connection, post_ids: list[int]):
 def publish_draft(
     post_id: int,
     _admin: dict = Depends(get_current_admin),
+    expected_version: int | None = Query(default=None, ge=1),
 ):
     with connect_db() as connection:
+        if expected_version is not None:
+            post = connection.execute(
+                "SELECT edit_version FROM posts WHERE id = %s AND deleted_at IS NULL FOR UPDATE",
+                (post_id,),
+            ).fetchone()
+            if post is not None:
+                check_edit_version(post["edit_version"], expected_version)
         published = publish_drafts_by_ids(connection, [post_id])
 
     if not published:
@@ -453,7 +511,7 @@ def delete_draft(
     with connect_db() as connection:
         deleted_post = connection.execute(
             """
-            UPDATE posts SET deleted_at = NOW()
+            UPDATE posts SET deleted_at = NOW(), edit_version = edit_version + 1
             WHERE id = %s AND status = 'draft' AND deleted_at IS NULL
             RETURNING id
             """,
@@ -484,7 +542,7 @@ def restore_trashed_post(post_id: int, _admin: dict = Depends(get_current_admin)
     with connect_db() as connection:
         restored_post = connection.execute(
             """
-            UPDATE posts SET deleted_at = NULL
+            UPDATE posts SET deleted_at = NULL, edit_version = edit_version + 1
             WHERE id = %s AND status = 'draft' AND deleted_at IS NOT NULL
             RETURNING id
             """,
@@ -502,7 +560,7 @@ def unpublish_posts_by_ids(connection, post_ids: list[int]):
     unpublished = connection.execute(
         """
         UPDATE posts
-        SET status = 'draft', updated_at = NOW()
+        SET status = 'draft', updated_at = NOW(), edit_version = edit_version + 1
         WHERE id = ANY(%s) AND deleted_at IS NULL AND status = 'published'
         RETURNING id, status
         """,
@@ -559,17 +617,19 @@ def batch_unpublish_posts(batch: BatchPostIdsRequest, _admin: dict = Depends(get
 def publish_post_update(
     post_id: int,
     _admin: dict = Depends(get_current_admin),
+    expected_version: int | None = Query(default=None, ge=1),
 ):
     with connect_db() as connection:
         # 和保存接口一样先锁定文章，防止发布过程中另一请求改写修改稿。
         post = connection.execute(
-            "SELECT id FROM posts WHERE id = %s AND status = 'published' AND deleted_at IS NULL FOR UPDATE",
+            "SELECT edit_version FROM posts WHERE id = %s AND status = 'published' AND deleted_at IS NULL FOR UPDATE",
             (post_id,),
         ).fetchone()
 
         if post is None:
             raise HTTPException(status_code=404, detail="没有找到已发布的文章")
 
+        check_edit_version(post["edit_version"], expected_version)
         # 取出待发布的标题和正文，并删除这份修改稿。
         revision = connection.execute(
             "DELETE FROM post_revisions WHERE post_id = %s RETURNING title, body, tags",
@@ -586,9 +646,10 @@ def publish_post_update(
             SET title = %s,
             body = %s,
             tags = %s,
-            updated_at = NOW()
+            updated_at = NOW(),
+            edit_version = edit_version + 1
             WHERE id = %s
-            RETURNING id, title, body, status, tags
+            RETURNING id, title, body, status, tags, edit_version
             """,
             (revision["title"], revision["body"], revision["tags"], post_id),
         ).fetchone()
@@ -599,12 +660,13 @@ def publish_post_update(
 def discard_post_revision(
     post_id: int,
     _admin: dict = Depends(get_current_admin),
+    expected_version: int | None = Query(default=None, ge=1),
 ):
     with connect_db() as connection:
         # 先锁定已发布的文章，与保存、发布更新和下架使用同一行锁。
         post = connection.execute(
             """
-            SELECT id, title, body, status, tags
+            SELECT id, title, body, status, tags, edit_version
             FROM posts
             WHERE id = %s AND status = 'published' AND deleted_at IS NULL
             FOR UPDATE
@@ -615,16 +677,20 @@ def discard_post_revision(
         if post is None:
             raise HTTPException(status_code=404, detail="没有找到已发布的文章")
 
+        check_edit_version(post["edit_version"], expected_version)
         # 删除这篇文章的修改稿。如果修改稿已被删除，继续返回公开版。
         deleted_revision = connection.execute(
             "DELETE FROM post_revisions WHERE post_id = %s",
             (post_id,),
         )
         if deleted_revision.rowcount:
-            connection.execute(
-                "UPDATE posts SET updated_at = NOW() WHERE id = %s",
+            post["edit_version"] = connection.execute(
+                """
+                UPDATE posts SET updated_at = NOW(), edit_version = edit_version + 1
+                WHERE id = %s RETURNING edit_version
+                """,
                 (post_id,),
-            )
+            ).fetchone()["edit_version"]
 
     # 数据库提交后，把公开版交给前端恢复编辑器内容。
     return post
@@ -688,6 +754,21 @@ def request_storage(
         raise HTTPException(status_code=502, detail="暂时无法连接图片存储") from None
 
 
+# 本地恢复演练可使用文件夹存放配图，线上继续使用 Supabase Storage。
+def local_image_path(filename: str) -> Path | None:
+    directory = os.getenv("BLOG_LOCAL_IMAGES_DIR")
+    return Path(directory) / filename if directory else None
+
+
+def store_image(filename: str, data: bytes, extension: str) -> None:
+    path = local_image_path(filename)
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return
+    request_storage(f"blog-images/{filename}", data, IMAGE_TYPES[extension])
+
+
 # 管理员上传图片，成功后返回可以写进 Markdown 的相对地址。
 @app.post("/api/admin/images", status_code=201)
 async def upload_image(request: Request, _admin: dict = Depends(get_current_admin)):
@@ -703,12 +784,7 @@ async def upload_image(request: Request, _admin: dict = Depends(get_current_admi
     extension = detect_image_extension(data)
     filename = f"{uuid4()}.{extension}"
 
-    await run_in_threadpool(
-        request_storage,
-        f"blog-images/{filename}",
-        data,
-        IMAGE_TYPES[extension],
-    )
+    await run_in_threadpool(store_image, filename, data, extension)
 
     return {"url": f"/api/images/{filename}"}
 
@@ -718,7 +794,16 @@ def read_image_data(image_id: UUID, extension: str) -> bytes:
     if extension not in IMAGE_TYPES:
         raise HTTPException(status_code=404, detail="图片不存在")
 
-    data = request_storage(f"authenticated/blog-images/{image_id}.{extension}")
+    filename = f"{image_id}.{extension}"
+    path = local_image_path(filename)
+    if path is None:
+        data = request_storage(f"authenticated/blog-images/{filename}")
+    else:
+        try:
+            with path.open("rb") as image:
+                data = image.read(MAX_IMAGE_SIZE + 1)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="图片不存在") from None
     if len(data) > MAX_IMAGE_SIZE:
         raise HTTPException(status_code=502, detail="存储中的图片超过大小限制")
 
@@ -769,11 +854,8 @@ def public_image(image_id: UUID, extension: str):
 
 
 # 识别图片上传功能生成的站内 Markdown 链接。
-BLOG_IMAGE_LINK = re.compile(
-    r"(!\[[^\]\n]*\]\()/api/images/("
-    r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.(?:png|jpg|webp)"
-    r")(?=\))"
-)
+BLOG_IMAGE_FILENAME = r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.(?:png|jpg|webp)"
+BLOG_IMAGE_LINK = re.compile(rf"(!\[[^\]\n]*\]\()/api/images/({BLOG_IMAGE_FILENAME})(?=\))")
 
 
 # 备份已保存的文章、修改稿和配图。较大的压缩包写入临时文件。
@@ -933,8 +1015,21 @@ def suggest_writing(draft: WritingSuggestionsRequest, _admin: dict = Depends(get
     except HTTPError as error:
         logger.warning("DeepSeek writing suggestions HTTP %s", error.code)
         error.close()
+        # 上游状态用于给管理员指明排查位置，响应不包含密钥或上游错误正文。
+        if error.code in (401, 403):
+            raise HTTPException(status_code=502, detail="DeepSeek 拒绝授权，请检查 Render 中的 API 密钥和模型权限。") from None
+        if error.code == 402:
+            raise HTTPException(status_code=502, detail="DeepSeek 余额不足，请到开放平台检查余额。") from None
+        if error.code == 429:
+            raise HTTPException(status_code=429, detail="DeepSeek 请求过于频繁，请稍后重试。") from None
+        if error.code in (400, 404, 422):
+            raise HTTPException(status_code=502, detail="DeepSeek 未接受请求，请检查模型配置和 Render 日志。") from None
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         logger.warning("DeepSeek writing suggestions failed: %s", type(error).__name__)
+        if isinstance(error, TimeoutError) or (
+            isinstance(error, URLError) and isinstance(error.reason, TimeoutError)
+        ):
+            raise HTTPException(status_code=504, detail="DeepSeek 响应超时，请稍后重试。") from None
 
     raise HTTPException(status_code=502, detail="暂时未能生成写作建议，请稍后重试")
 

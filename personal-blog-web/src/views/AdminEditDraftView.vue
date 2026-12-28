@@ -5,24 +5,20 @@ import { onBeforeRouteUpdate, RouterLink, useRoute } from 'vue-router'
 import { parsePostTags } from '../postTags'
 import PostEditor from '../components/PostEditor.vue'
 import DraftRecoveryPrompt from '../components/DraftRecoveryPrompt.vue'
+import DraftConflictNotice from '../components/DraftConflictNotice.vue'
+import { isEditConflict, type EditableDraft } from '../draftEditing'
 import { useAdminSession } from '../composables/useAdminSession'
 import { useLocalDraftRecovery } from '../composables/useLocalDraftRecovery'
 import { ElButton } from 'element-plus/es/components/button/index'
 import { useUnsavedChangesWarning } from '../composables/useUnsavedChangesWarning'
 
-type Draft = {
-    id: number
-    title: string
-    body: string
-    tags: string[]
-    status: 'draft' | 'published'
-    has_revision: boolean
-}
+type Draft = EditableDraft
 
 const route = useRoute()
 const { currentUsername, checkSession } = useAdminSession()
 const draft = ref<Draft | null>(null)
 const tags = ref('')
+const hasConflict = ref(false)
 // 保留数据库里最后一次确认的标题和正文，用来对照当前输入。
 const savedDraft = ref<Draft | null>(null)
 
@@ -52,13 +48,21 @@ const recoveryKey = computed(() => draft.value && currentUsername.value
 )
 const { pending, unavailable, restore, clear } = useLocalDraftRecovery(
     recoveryKey,
-    computed(() => ({ title: draft.value?.title ?? '', body: draft.value?.body ?? '', tags: tags.value })),
+    computed(() => ({
+        title: draft.value?.title ?? '',
+        body: draft.value?.body ?? '',
+        tags: tags.value,
+        editVersion: draft.value?.edit_version,
+        requiresReview: hasConflict.value,
+    })),
     hasUnsavedChanges,
     (text) => {
         if (!draft.value) return
         draft.value.title = text.title
         draft.value.body = text.body
         tags.value = text.tags
+        if (text.editVersion !== undefined) draft.value.edit_version = text.editVersion
+        hasConflict.value = Boolean(text.requiresReview)
     },
 )
 
@@ -111,7 +115,7 @@ const saveMessage = ref('')
 // 把编辑后的标题和正文保存到当前草稿。
 async function saveDraft() {
     const currentDraft = draft.value
-    if (!currentDraft || pending.value || isUploading.value || isDiscarding.value || isSaving.value || isPublishing.value || publishedPostId.value !== null) return
+    if (!currentDraft || hasConflict.value || pending.value || isUploading.value || isDiscarding.value || isSaving.value || isPublishing.value || publishedPostId.value !== null) return
 
     isSaving.value = true
     saveMessage.value = ''
@@ -126,8 +130,14 @@ async function saveDraft() {
                 title: currentDraft.title.trim(),
                 body: currentDraft.body,
                 tags: parsePostTags(tags.value),
+                expected_version: currentDraft.edit_version,
             }),
         })
+
+        if (await isEditConflict(response)) {
+            hasConflict.value = true
+            return
+        }
 
         // 保存失败时保留表单里的修改，让你修正或重试。
         if (response.status === 401) {
@@ -173,7 +183,7 @@ const publishMessage = ref('')
 // 发布数据库里已保存的草稿，成功后记录公开文章编号。
 async function publishDraft() {
     const currentDraft = draft.value
-    if (!currentDraft || pending.value || isUploading.value || isDiscarding.value || hasUnsavedChanges.value || isSaving.value ||
+    if (!currentDraft || hasConflict.value || pending.value || isUploading.value || isDiscarding.value || hasUnsavedChanges.value || isSaving.value ||
         isPublishing.value || publishedPostId.value !== null) return
 
     isPublishing.value = true
@@ -183,9 +193,14 @@ async function publishDraft() {
     try {
         // 已发布文章应用修改稿，普通草稿走首次发布接口。
         const action = currentDraft.status === 'published' ? 'publish-update' : 'publish'
-        const response = await fetch(`/api/admin/posts/${currentDraft.id}/${action}`, {
+        const response = await fetch(`/api/admin/posts/${currentDraft.id}/${action}?expected_version=${currentDraft.edit_version}`, {
             method: 'POST',
         })
+
+        if (await isEditConflict(response)) {
+            hasConflict.value = true
+            return
+        }
 
         // 当前公开版没有待发布的修改，先编辑并保存一份修改稿。
         if (response.status === 409) {
@@ -223,7 +238,7 @@ const isDiscarding = ref(false)
 // 删除已保存的修改稿，并把编辑器恢复到当前公开版。
 async function discardRevision() {
     const currentDraft = draft.value
-    if (!currentDraft?.has_revision || pending.value || isUploading.value || isDiscarding.value || isSaving.value || isPublishing.value) return
+    if (!currentDraft?.has_revision || hasConflict.value || pending.value || isUploading.value || isDiscarding.value || isSaving.value || isPublishing.value) return
 
     if (!window.confirm('确定丢弃待发布修改吗？当前表单中未保存的输入也会清除。')) return
 
@@ -232,9 +247,14 @@ async function discardRevision() {
     publishMessage.value = ''
 
     try {
-        const response = await fetch(`/api/admin/posts/${currentDraft.id}/revision`, {
+        const response = await fetch(`/api/admin/posts/${currentDraft.id}/revision?expected_version=${currentDraft.edit_version}`, {
             method: 'DELETE',
         })
+
+        if (await isEditConflict(response)) {
+            hasConflict.value = true
+            return
+        }
 
         if (response.status === 401) {
             saveMessage.value = '登录已失效，请重新登录后再试。'
@@ -264,6 +284,16 @@ async function discardRevision() {
         isDiscarding.value = false
     }
 }
+// 对照最新版后保留正在编辑的内容，保存时仍会检查是否又发生改动。
+function reviewLatest(latest: EditableDraft) {
+    if (!draft.value) return
+    draft.value.edit_version = latest.edit_version
+    draft.value.status = latest.status
+    draft.value.has_revision = latest.has_revision
+    savedDraft.value = { ...latest }
+    hasConflict.value = false
+    saveMessage.value = '已更新参考版本。需要提交当前输入时，请先保存。'
+}
 </script>
 
 <template>
@@ -279,19 +309,20 @@ async function discardRevision() {
         <form v-else-if="draft" @submit.prevent="saveDraft">
             <DraftRecoveryPrompt :pending="Boolean(pending)" :unavailable="unavailable"
                 @restore="restore" @discard="clear" />
+            <DraftConflictNotice v-if="hasConflict" :post-id="draft.id" @reviewed="reviewLatest" />
             <fieldset :disabled="Boolean(pending) || isSaving || isPublishing || isDiscarding || publishedPostId !== null">
                 <div v-if="publishedPostId === null" class="editor-actions">
                     <span v-if="hasUnsavedChanges">有未保存的修改</span>
-                    <ElButton native-type="submit" :loading="isSaving" :disabled="isPublishing || isUploading">
+                    <ElButton native-type="submit" :loading="isSaving" :disabled="hasConflict || isPublishing || isUploading">
                         {{ draft.status === 'published' ? '保存修改稿' : '保存草稿' }}
                     </ElButton>
-                    <ElButton native-type="button" type="primary" :loading="isPublishing" :disabled="hasUnsavedChanges || isSaving || isUploading"
+                    <ElButton native-type="button" type="primary" :loading="isPublishing" :disabled="hasConflict || hasUnsavedChanges || isSaving || isUploading"
                         @click="publishDraft">
                         {{ draft.status === 'published' ? '发布更新' : '发布' }}
                     </ElButton>
                     <!-- 已发布文章有修改稿时，才显示丢弃按钮。 -->
                     <ElButton v-if="draft.status === 'published' && draft.has_revision" native-type="button"
-                        :loading="isDiscarding" :disabled="isUploading" @click="discardRevision">
+                        :loading="isDiscarding" :disabled="hasConflict || isUploading" @click="discardRevision">
                         丢弃待发布修改
                     </ElButton>
                 </div>

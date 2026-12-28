@@ -74,6 +74,9 @@ async function uploadImage(event: Event) {
       required
     />
 
+    <!-- 写作助手紧跟标题，打开编辑器时就能看到。 -->
+    <WritingAssistant v-model:title="title" v-model:body="body" v-model:tags="tags" />
+
     <label class="pane-label" for="post-tags">标签</label>
     <input id="post-tags" v-model="tags" placeholder="比如 Vue，部署（用逗号分隔）" />
 
@@ -107,6 +110,5 @@ async function uploadImage(event: Event) {
       </section>
     </div>
 
-    <WritingAssistant v-model:title="title" v-model:body="body" v-model:tags="tags" />
   </div>
 </template>

@@ -5,12 +5,14 @@ import { onBeforeRouteUpdate, RouterLink, useRoute, useRouter } from 'vue-router
 import { ElButton } from 'element-plus/es/components/button/index'
 import PostEditor from '../components/PostEditor.vue'
 import DraftRecoveryPrompt from '../components/DraftRecoveryPrompt.vue'
+import DraftConflictNotice from '../components/DraftConflictNotice.vue'
+import { isEditConflict, type EditableDraft } from '../draftEditing'
 import { parsePostTags } from '../postTags'
 import { useAdminSession } from '../composables/useAdminSession'
 import { useLocalDraftRecovery } from '../composables/useLocalDraftRecovery'
 import { useUnsavedChangesWarning } from '../composables/useUnsavedChangesWarning'
 
-type SavedPost = { id: number; title: string; body: string; tags: string[]; status: 'draft' | 'published' }
+type SavedPost = Omit<EditableDraft, 'has_revision'>
 
 const route = useRoute()
 const router = useRouter()
@@ -21,6 +23,9 @@ const emptyText = { title: '', body: '', tags: '' }
 const form = ref({ ...emptyText })
 const savedText = ref({ ...emptyText })
 const savedPostId = ref<number | null>(null)
+const editVersion = ref<number>()
+const firstSaveRequestId = ref<string>()
+const hasConflict = ref(false)
 const isPublished = ref(false)
 const isLoading = ref(false)
 const isSaving = ref(false)
@@ -37,17 +42,25 @@ const hasUnsavedChanges = computed(() =>
 useUnsavedChangesWarning(hasUnsavedChanges)
 
 // 首次保存前用新建页的键，拿到编号后按文章编号保留未保存的副本。
-const recoveryKey = computed(() => !isLoading.value && !loadError.value && !isPublished.value && currentUsername.value
+const recoveryKey = computed(() => !isLoading.value && !loadError.value && currentUsername.value
   ? `blog-draft:${currentUsername.value}:${savedPostId.value ?? 'new'}`
   : null,
 )
 const { pending, unavailable, restore, clear } = useLocalDraftRecovery(
-  recoveryKey, computed(() => ({ ...form.value })), hasUnsavedChanges,
-  text => { form.value = text },
+  recoveryKey,
+  computed(() => ({ ...form.value, editVersion: editVersion.value, requestId: firstSaveRequestId.value, requiresReview: hasConflict.value })),
+  hasUnsavedChanges,
+  ({ title, body, tags, editVersion: recoveredVersion, requestId, requiresReview }) => {
+    form.value = { title, body, tags }
+    if (recoveredVersion !== undefined) editVersion.value = recoveredVersion
+    if (savedPostId.value === null) firstSaveRequestId.value = requestId
+    hasConflict.value = Boolean(requiresReview)
+  },
 )
 
 function useSavedPost(post: SavedPost) {
   savedPostId.value = post.id
+  editVersion.value = post.edit_version
   isPublished.value = post.status === 'published'
   savedText.value = { title: post.title, body: post.body, tags: post.tags.join(', ') }
   form.value = { ...savedText.value }
@@ -65,6 +78,9 @@ watch(() => route.query.draft, async (draftId, _previousId, onCleanup) => {
   loadError.value = ''
   message.value = ''
   savedPostId.value = null
+  firstSaveRequestId.value = undefined
+  editVersion.value = undefined
+  hasConflict.value = false
   isPublished.value = false
   form.value = { ...emptyText }
   savedText.value = { ...emptyText }
@@ -96,21 +112,27 @@ watch(() => route.query.draft, async (draftId, _previousId, onCleanup) => {
 // 第一次保存使用 POST，拿到编号后的保存使用 PUT 更新同一条记录。
 async function saveDraft() {
   if (isSaving.value || isLoading.value || isUploading.value || isPublishing.value ||
-    isPublished.value || pending.value || (savedPostId.value !== null && !hasUnsavedChanges.value)) return
+    isPublished.value || hasConflict.value || pending.value || (savedPostId.value !== null && !hasUnsavedChanges.value)) return
 
   const postId = savedPostId.value
   const routeRef = router.currentRoute.value
+  // 第一次保存的编号随本地副本保留，响应丢失时重试同一请求。
+  if (postId === null) firstSaveRequestId.value ??= crypto.randomUUID()
+  const outgoing = {
+    title: form.value.title.trim(),
+    body: form.value.body,
+    tags: parsePostTags(form.value.tags),
+  }
   isSaving.value = true
   message.value = ''
   try {
     const response = await fetch(postId === null ? '/api/admin/posts' : `/api/admin/posts/${postId}`, {
       method: postId === null ? 'POST' : 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title: form.value.title.trim(),
-        body: form.value.body,
-        tags: parsePostTags(form.value.tags),
-      }),
+      headers: {
+        'Content-Type': 'application/json',
+        ...(postId === null && firstSaveRequestId.value ? { 'Idempotency-Key': firstSaveRequestId.value } : {}),
+      },
+      body: JSON.stringify({ ...outgoing, expected_version: editVersion.value }),
     })
 
     if (response.status === 401) {
@@ -125,13 +147,29 @@ async function saveDraft() {
       message.value = '找不到这篇草稿，请到文章管理确认状态。'
       return
     }
+    if (await isEditConflict(response)) {
+      hasConflict.value = true
+      return
+    }
+    if (response.status === 409) {
+      message.value = '上一次保存的草稿当前不可编辑，请到文章管理或回收站确认。'
+      return
+    }
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
 
     const post: SavedPost = await response.json()
+    const currentText = { ...form.value }
     clear()
+    firstSaveRequestId.value = undefined
     useSavedPost(post)
+    if (post.title !== outgoing.title || post.body !== outgoing.body ||
+      JSON.stringify(post.tags) !== JSON.stringify(outgoing.tags)) {
+      // 重试可能找回已创建但内容不同的草稿，保留这次输入供核对。
+      form.value = currentText
+      hasConflict.value = true
+    }
     if (!currentUsername.value) void checkSession()
-    message.value = isPublished.value ? '修改稿已保存，可前往编辑页发布更新。' : '草稿已保存。'
+    message.value = hasConflict.value ? '' : '草稿已保存。'
     if (postId === null && router.currentRoute.value === routeRef) {
       await router.replace({ query: { draft: String(post.id) } })
     }
@@ -145,13 +183,19 @@ async function saveDraft() {
 // 发布当前编号最后一次保存的内容，表单上有新修改时先保存。
 async function publishSavedDraft() {
   const postId = savedPostId.value
-  if (postId === null || hasUnsavedChanges.value || pending.value || isSaving.value ||
+  if (postId === null || hasUnsavedChanges.value || hasConflict.value || pending.value || isSaving.value ||
     isUploading.value || isPublishing.value || isPublished.value) return
 
   isPublishing.value = true
   message.value = ''
   try {
-    const response = await fetch(`/api/admin/posts/${postId}/publish`, { method: 'POST' })
+    const response = await fetch(`/api/admin/posts/${postId}/publish?expected_version=${editVersion.value}`, {
+      method: 'POST',
+    })
+    if (await isEditConflict(response)) {
+      hasConflict.value = true
+      return
+    }
     if (response.status === 401) {
       message.value = '登录已失效，请重新登录后再发布。'
       return
@@ -170,6 +214,16 @@ async function publishSavedDraft() {
     isPublishing.value = false
   }
 }
+// 核对后仅更换用来比较的服务器版本，当前输入继续保留。
+function reviewLatest(latest: EditableDraft) {
+  editVersion.value = latest.edit_version
+  savedText.value = { title: latest.title, body: latest.body, tags: latest.tags.join(', ') }
+  isPublished.value = latest.status === 'published'
+  hasConflict.value = false
+  message.value = isPublished.value
+    ? '这篇文章已发布，请打开编辑文章继续处理当前修改。'
+    : '已更新参考版本。需要提交当前输入时，请保存草稿。'
+}
 </script>
 
 <template>
@@ -183,6 +237,8 @@ async function publishSavedDraft() {
     <template v-else>
       <DraftRecoveryPrompt :pending="Boolean(pending)" :unavailable="unavailable"
         @restore="restore" @discard="clear" />
+      <DraftConflictNotice v-if="hasConflict && savedPostId !== null" :post-id="savedPostId"
+        @reviewed="reviewLatest" />
       <div class="editor-actions">
         <span v-if="hasUnsavedChanges">有未保存的修改</span>
         <template v-if="isPublished">
@@ -191,11 +247,11 @@ async function publishSavedDraft() {
         </template>
         <template v-else>
           <ElButton native-type="submit" :loading="isSaving"
-            :disabled="Boolean(pending) || isPublishing || isUploading || (savedPostId !== null && !hasUnsavedChanges)">
+            :disabled="hasConflict || Boolean(pending) || isPublishing || isUploading || (savedPostId !== null && !hasUnsavedChanges)">
             保存草稿
           </ElButton>
           <ElButton v-if="savedPostId !== null" native-type="button" type="primary" :loading="isPublishing"
-            :disabled="Boolean(pending) || hasUnsavedChanges || isSaving || isUploading"
+            :disabled="hasConflict || Boolean(pending) || hasUnsavedChanges || isSaving || isUploading"
             @click="publishSavedDraft">
             发布
           </ElButton>
