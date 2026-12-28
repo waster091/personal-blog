@@ -5,6 +5,8 @@ type DraftText = {
   title: string
   body: string
   tags: string
+  summary: string
+  cover: string
   editVersion?: number
   requestId?: string
   requiresReview?: boolean
@@ -64,10 +66,15 @@ export function useLocalDraftRecovery(
           const copy = JSON.parse(raw) as Partial<DraftText> | null
           if (typeof copy?.title === 'string' && typeof copy.body === 'string' &&
             typeof copy.tags === 'string') {
-            if (copy.title !== current.title || copy.body !== current.body || copy.tags !== current.tags) {
+            // 旧副本缺少摘要和封面时，沿用当前服务器上的内容。
+            const summary = typeof copy.summary === 'string' ? copy.summary : current.summary
+            const cover = typeof copy.cover === 'string' ? copy.cover : current.cover
+            if (copy.title !== current.title || copy.body !== current.body || copy.tags !== current.tags ||
+                summary !== current.summary || cover !== current.cover || copy.requiresReview) {
               pendingRaw = raw
               // 继续使用当初编辑的版本与首次保存编号，刷新也能检测冲突和安全重试。
               pending.value = {
+                summary, cover,
                 title: copy.title,
                 body: copy.body,
                 tags: copy.tags,

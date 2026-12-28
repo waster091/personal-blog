@@ -1,114 +1,153 @@
-<!-- 通用文章编辑器：编辑标题、标签和 Markdown 正文，支持图片上传和实时预览。 -->
+<!-- 共用编辑器：管理写作工具、光标选区、配图、实时预览和发布按钮。 -->
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import { ElButton } from 'element-plus/es/components/button/index'
+import { minutes, preview, upload } from '../site'
+import type { EditableDraft } from '../draftEditing'
 import MarkdownContent from './MarkdownContent.vue'
 import WritingAssistant from './WritingAssistant.vue'
+import ImagePicker from './ImagePicker.vue'
 
-// 把表单内容同步给新建页和编辑页，由它们负责保存文章。
+const props = defineProps<{
+  saved?: EditableDraft
+  dirty: boolean
+  busy: boolean
+  conflict: boolean
+  message: string
+}>()
+const emit = defineEmits<{ action: [kind: 'save' | 'publish' | 'discard']; changed: [] }>()
 const title = defineModel<string>('title', { required: true })
-const tags = defineModel<string>('tags', { required: true })
 const body = defineModel<string>('body', { required: true })
-
-// 记录上传进度和错误，上传期间禁止重复选择文件。
-const maxImageSize = 5 * 1024 * 1024
-// 将上传状态同步给父页面，让保存、发布和丢弃都能等待上传结束。
-const isUploading = defineModel<boolean>('uploading', { required: true })
-const uploadError = ref('')
-
-// 只替换预览里的图片地址，让管理员能看到尚未发布的配图。
-const previewBody = computed(() =>
-  body.value.replace(
-    /(!\[[^\]]*\]\()\/api\/images\/([a-f0-9-]+\.(?:png|jpg|webp))\)/g,
-    '$1/api/admin/images/$2)',
-  ),
-)
-
-// 把选中的文件发给 FastAPI，成功后将图片链接追加到 Markdown 正文。
-async function uploadImage(event: Event) {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-
-  // 清空选择，方便失败后重选同一张图。
-  input.value = ''
-  if (!file || isUploading.value) return
-
-  uploadError.value = ''
-
-  if (file.size > maxImageSize) {
-    uploadError.value = '单张图片不能超过 5 MiB。'
-    return
+const tags = defineModel<string>('tags', { required: true })
+const cover = defineModel<string>('cover', { required: true })
+const summary = defineModel<string>('summary', { required: true })
+const uploading = defineModel<boolean>('uploading', { required: true })
+const published = computed(() => props.saved?.status === 'published')
+const locked = computed(() => props.conflict || props.busy || uploading.value)
+const count = computed(() => Array.from(body.value.replace(/\s/g, '')).length)
+const mode = ref<'edit' | 'split' | 'preview'>('split')
+const full = ref(false)
+const input = ref<HTMLTextAreaElement>()
+const file = ref<HTMLInputElement>()
+const ai = ref<InstanceType<typeof WritingAssistant>>()
+const error = ref('')
+const start = ref(0)
+const end = ref(0)
+const tools = [
+  ['加粗', '**', '**'], ['斜体', '*', '*'], ['标题', '## ', ''],
+  ['引用', '> ', ''], ['代码', '```\n', '\n```'], ['链接', '[', '](https://)'],
+] as const
+const previewBody = computed(() => body.value.replace(
+  /(!\[[^\]]*\]\()\/api\/images\/([a-f0-9-]+\.(?:png|jpg|webp))\)/g,
+  '$1/api/admin/images/$2)',
+))
+// 发生冲突时退出全屏，方便查看服务器版和自己的输入。
+watch(() => props.conflict, (conflict) => {
+  if (conflict) full.value = false
+})
+watch([title, body, tags, summary, cover], () => {
+  if (!props.busy) {
+    error.value = ''
+    emit('changed')
   }
+})
 
-  isUploading.value = true
+// 保留文本框失焦前的位置，打开图库或 AI 面板后仍能操作原来的选区。
+function remember() {
+  if (!input.value || uploading.value) return
+  start.value = input.value.selectionStart
+  end.value = input.value.selectionEnd
+}
+async function insert(before: string, after: string, replace = false) {
+  const position = Math.min(start.value, body.value.length)
+  const selection = replace ? '' : body.value.slice(position, end.value)
+  const text = before + selection + after
+  body.value = body.value.slice(0, position) + text + body.value.slice(end.value)
+  if (mode.value === 'preview') mode.value = 'split'
+  await nextTick()
+  input.value?.focus()
+  const cursor = position + before.length
+  input.value?.setSelectionRange(cursor, cursor + selection.length)
+  remember()
+}
+function insertImage(url: string) {
+  void insert('![文章配图](' + url + ')', '', true)
+}
+
+async function uploadBody(event: Event) {
+  const el = event.target as HTMLInputElement
+  const selected = el.files?.[0]
+  el.value = ''
+  if (!selected || uploading.value) return
+  uploading.value = true
+  error.value = ''
   try {
-    const response = await fetch('/api/admin/images', {
-      method: 'POST',
-      body: file,
-    })
-
-    if (!response.ok) {
-      const result: { detail?: string } = await response.json().catch(() => ({}))
-      uploadError.value = result.detail || '上传失败，请稍后重试。'
-      return
-    }
-
-    const image: { url: string } = await response.json()
-    const separator = body.value ? '\n\n' : ''
-    body.value += `${separator}![文章配图](${image.url})`
-  } catch {
-    uploadError.value = '未能完成上传，请检查后端连接后重试。'
+    const url = await upload(selected)
+    insertImage(url)
+  } catch (reason) {
+    error.value = String(reason)
   } finally {
-    isUploading.value = false
+    uploading.value = false
   }
 }
 </script>
 
 <template>
-  <div class="editor paper">
-    <input
-      v-model="title"
-      class="editor-title"
-      placeholder="输入文章标题"
-      aria-label="标题"
-      maxlength="200"
-      required
-    />
-
-    <!-- 写作助手紧跟标题，打开编辑器时就能看到。 -->
-    <WritingAssistant v-model:title="title" v-model:body="body" v-model:tags="tags" />
-
-    <label class="pane-label" for="post-tags">标签</label>
-    <input id="post-tags" v-model="tags" placeholder="比如 Vue，部署（用逗号分隔）" />
-
-    <!-- 选择本地图片后开始上传，并显示进度或错误。 -->
-    <label class="pane-label" for="post-image">上传图片</label>
-    <input
-      id="post-image"
-      type="file"
-      accept="image/png,image/jpeg,image/webp"
-      :disabled="isUploading"
-      @change="uploadImage"
-    />
-    <p v-if="isUploading" role="status">正在上传图片…</p>
-    <p v-if="uploadError" role="alert">{{ uploadError }}</p>
-
-    <div class="editor-split">
-      <div>
-        <label class="pane-label" for="post-body">Markdown 正文</label>
-        <textarea
-          id="post-body"
-          v-model="body"
-          placeholder="从这里开始写作…"
-          rows="14"
-        ></textarea>
-      </div>
-
-      <!-- 用和公开文章相同的组件渲染预览。 -->
-      <section>
-        <h2 class="pane-label">实时预览</h2>
-        <MarkdownContent :source="previewBody" />
-      </section>
+  <section :class="{ 'full-editor': full }" @keydown.esc="full = false">
+    <div class="controls editor-top">
+      <RouterLink to="/admin/posts">返回</RouterLink>
+      <strong>{{ published ? '编辑文章' : saved ? '编辑草稿' : '写文章' }}</strong>
+      <span role="status">{{ uploading ? '上传中…' : busy ? '处理中…' : dirty ? '未保存' : saved ? '已保存' : '' }}</span>
+      <RouterLink v-if="published && saved" :to="'/post/'+saved.id">查看文章</RouterLink>
+      <button v-if="saved?.has_revision" type="button" :disabled="locked" @click="emit('action','discard')">丢弃待发布修改</button>
+      <ElButton :disabled="busy || uploading" @click="ai?.open()">AI 写作助手</ElButton>
+      <ElButton :disabled="locked || (!dirty && !!saved)" @click="emit('action','save')">
+        {{ published ? '保存修改稿' : '保存草稿' }}
+      </ElButton>
+      <ElButton type="primary" :disabled="locked || (published && !dirty && !saved?.has_revision)" @click="emit('action','publish')">
+        {{ published ? '发布更新' : '发布' }}
+      </ElButton>
+      <button type="button" @click="full = !full">{{ full ? '退出全屏' : '全屏' }}</button>
     </div>
-
-  </div>
+    <p v-if="message" role="status">{{ message }}</p>
+    <p v-if="error" role="alert">{{ error }}</p>
+    <fieldset class="editor paper" :disabled="busy || uploading">
+      <input class="editor-title" v-model="title" placeholder="输入文章标题" aria-label="标题" maxlength="200" />
+      <div class="metadata">
+        <input v-model="summary" placeholder="文章摘要，留空时自动截取正文" maxlength="500" aria-label="文章摘要" />
+        <input v-model="tags" placeholder="标签，用逗号分隔" aria-label="标签" />
+        <img v-if="cover" :src="preview(cover)" alt="封面" height="42" />
+        <ImagePicker @select="cover = $event">{{ cover ? '更换封面' : '添加封面' }}</ImagePicker>
+        <button v-if="cover" type="button" @click="cover = ''">移除</button>
+      </div>
+      <div class="controls formatting">
+        <button v-for="[label,before,after] in tools" :key="label" type="button"
+          @click="insert(before, after)">{{ label }}</button>
+        <input hidden ref="file" type="file" accept="image/png,image/jpeg,image/webp" @change="uploadBody" />
+        <button type="button" @click="file?.click()">上传图片</button>
+        <ImagePicker @select="insertImage">图库</ImagePicker>
+        <select v-model="mode" aria-label="编辑布局">
+          <option value="split">分栏</option><option value="edit">仅编辑</option><option value="preview">仅预览</option>
+        </select>
+      </div>
+      <div class="editor-split" :class="{ single: mode !== 'split' }">
+        <div v-show="mode !== 'preview'">
+          <label class="pane-label" for="post-body">Markdown 正文</label>
+          <textarea id="post-body" ref="input" v-model="body" @select="remember" @blur="remember"
+            @keyup="remember" @mouseup="remember" @input="remember" placeholder="从这里开始写作…"></textarea>
+        </div>
+        <section v-if="mode !== 'edit'">
+          <h2 class="pane-label">实时预览</h2>
+          <MarkdownContent :source="previewBody" />
+        </section>
+      </div>
+    </fieldset>
+    <footer class="controls">
+      {{ count }} 字 · 预计阅读 {{ minutes(count) }} 分钟
+      <span v-if="saved?.updated_at">最后保存 {{ new Date(saved.updated_at).toLocaleString() }}</span>
+      <RouterLink target="_blank" to="/admin/login">登录状态</RouterLink>
+    </footer>
+    <WritingAssistant ref="ai" :start="start" :end="end" v-model:title="title" v-model:tags="tags"
+      v-model:summary="summary" v-model:body="body" />
+  </section>
 </template>

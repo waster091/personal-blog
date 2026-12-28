@@ -1,120 +1,129 @@
-<!-- AI 写作助手：主动请求建议，并把选中的标题、摘要或标签填入当前表单。 -->
+<!-- AI 侧栏：先展示建议，只有点击采用后才修改本地表单。 -->
 <script setup lang="ts">
-import { onUnmounted, ref } from 'vue'
-import { useAdminSession } from '../composables/useAdminSession'
+import { computed, onUnmounted, ref } from 'vue'
+import { send } from '../site'
 import { parsePostTags } from '../postTags'
 
-type Suggestions = { title: string; summary: string; tags: string[] }
 const title = defineModel<string>('title', { required: true })
-const body = defineModel<string>('body', { required: true })
+const summary = defineModel<string>('summary', { required: true })
 const tags = defineModel<string>('tags', { required: true })
-const { currentUsername } = useAdminSession()
-const suggestions = ref<Suggestions | null>(null)
-const isLoading = ref(false)
+const body = defineModel<string>('body', { required: true })
+const props = defineProps<{ start: number; end: number }>()
+const drawer = ref<HTMLDialogElement>()
+const actions = {
+  title: '生成标题', summary: '生成摘要', tags: '推荐标签',
+  polish: '润色正文', continue: '续写文章', correct: '检查错别字',
+}
+type Action = keyof typeof actions
+type Suggestions = { title: string; summary: string; tags: string[] }
+const action = ref<Action>('title')
+const busy = ref(false)
 const message = ref('')
-const applied = ref({ title: false, summary: false, tags: false })
-let request: AbortController | undefined
+const result = ref('')
+const original = ref('')
+const selected = ref('')
+const from = ref(0)
+const to = ref(0)
+const changed = computed(() => original.value !== body.value)
+let sequence = 0
 
-// 仅在点击生成时发送当前正文。请求期间正文变化时，提示重新生成。
-async function generate() {
-  if (isLoading.value || !currentUsername.value) return
-  const draftText = body.value.trim()
-  if (!draftText || Array.from(draftText).length > 30_000) {
-    message.value = '请输入 1 到 30,000 个字符的正文。'
+function open() {
+  from.value = props.start
+  to.value = props.end
+  original.value = body.value
+  selected.value = body.value.slice(from.value, to.value)
+  result.value = ''
+  message.value = ''
+  drawer.value?.showModal()
+}
+defineExpose({ open })
+
+// 关闭抽屉后忽略旧请求，防止迟到的结果跑到下一次预览。
+function cancel() {
+  sequence++
+  busy.value = false
+}
+onUnmounted(cancel)
+
+async function generate(kind: Action) {
+  if (busy.value) return
+  const text = (kind === 'polish' || kind === 'correct') && selected.value ? selected.value : body.value
+  if (!text.trim() || Array.from(text).length > 30000) {
+    message.value = '请输入 1 至 30,000 个字符，长文可选中一段润色或纠错。'
     return
   }
-
-  request = new AbortController()
-  isLoading.value = true
-  suggestions.value = null
+  const request = ++sequence
+  busy.value = true
+  action.value = kind
+  result.value = ''
   message.value = ''
-  applied.value = { title: false, summary: false, tags: false }
-
   try {
-    const response = await fetch('/api/admin/writing-suggestions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ body: draftText }),
-      signal: request.signal,
-    })
-    if (!response.ok) {
-      const result: { detail?: unknown } = await response.json().catch(() => ({}))
-      message.value = response.status === 401
-        ? '登录已失效，请重新登录。'
-        : typeof result.detail === 'string' ? result.detail : '生成建议失败，请稍后重试。'
-      return
+    let output: string
+    if (kind === 'title' || kind === 'summary' || kind === 'tags') {
+      const suggestions = await send<Suggestions>('admin/writing-suggestions', { body: text }, 'POST')
+      output = kind === 'tags' ? suggestions.tags.join(', ') : suggestions[kind]
+    } else {
+      const edit = await send<{ text: string }>('admin/writing-edit', { body: text, action: kind }, 'POST')
+      output = edit.text
     }
-    const result: Suggestions = await response.json()
-    if (draftText !== body.value.trim()) {
-      message.value = '正文已有改动，请根据最新内容重新生成。'
-      return
-    }
-    suggestions.value = result
-  } catch {
-    if (!request.signal.aborted) message.value = '未能连接写作助手，请稍后重试。'
+    if (request !== sequence) return
+    result.value = output
+    if (!output.trim()) message.value = '没有可采用的建议。'
+  } catch (error) {
+    if (request === sequence) message.value = String(error)
   } finally {
-    request = undefined
-    isLoading.value = false
+    if (request === sequence) busy.value = false
   }
 }
 
-onUnmounted(() => request?.abort())
-
-// 采纳只改动表单，摘要作为开头段落，标签与已有输入合并。
-function applySuggestion(field: keyof Suggestions) {
-  const result = suggestions.value
-  if (!result || applied.value[field]) return
-  if (field === 'title') title.value = result.title.slice(0, 200)
-  if (field === 'summary') body.value = `${result.summary.trim()}\n\n${body.value}`
-  if (field === 'tags') tags.value = parsePostTags([tags.value, ...result.tags].join(',')).join(', ')
-  applied.value[field] = true
+// 只替换生成时选中的范围，续写固定追加到文末。
+function apply() {
+  if (busy.value || changed.value || !result.value.trim()) return
+  const value = result.value
+  switch (action.value) {
+    case 'title': title.value = value.slice(0, 200); break
+    case 'summary': summary.value = value.slice(0, 500); break
+    case 'tags': tags.value = parsePostTags(tags.value + ',' + value).join(', '); break
+    case 'continue': body.value += '\n\n' + value; break
+    default:
+      body.value = selected.value
+        ? body.value.slice(0, from.value) + value + body.value.slice(to.value)
+        : value
+  }
+  drawer.value?.close()
 }
 </script>
 
 <template>
-  <details v-if="currentUsername" class="writing-assistant">
-    <summary>AI 写作助手</summary>
-    <p>点击生成会将当前正文发送给 DeepSeek。</p>
-    <button type="button" :disabled="isLoading || !body.trim()" @click="generate">
-      {{ isLoading ? '生成中…' : '生成写作建议' }}
-    </button>
-    <p v-if="message" role="status">{{ message }}</p>
-    <dl v-if="suggestions" class="suggestions">
-      <dt>标题</dt>
-      <dd>
-        {{ suggestions.title }}
-        <button type="button" :disabled="applied.title" @click="applySuggestion('title')">
-          {{ applied.title ? '已采用' : '替换标题' }}
-        </button>
-      </dd>
-      <dt>摘要</dt>
-      <dd>
-        {{ suggestions.summary }}
-        <button type="button" :disabled="applied.summary" @click="applySuggestion('summary')">
-          {{ applied.summary ? '已采用' : '插入正文开头' }}
-        </button>
-      </dd>
-      <dt>标签</dt>
-      <dd>
-        {{ suggestions.tags.join('、') }}
-        <button type="button" :disabled="applied.tags || !suggestions.tags.length" @click="applySuggestion('tags')">
-          {{ applied.tags ? '已采用' : '添加标签' }}
-        </button>
-      </dd>
-    </dl>
-  </details>
+  <dialog ref="drawer" class="assistant panel" @close="cancel">
+    <div class="stack">
+      <div class="workspace-bar"><h2>AI 写作助手</h2><button type="button" @click="drawer?.close()">关闭</button></div>
+      <p>点击功能后将内容发送给 DeepSeek。{{ selected ? '润色和纠错仅发送选中部分，其余功能发送全文。' : '本次处理全文。' }}</p>
+      <div class="controls">
+        <button type="button" v-for="(label,key) in actions" :key="key" :disabled="busy || changed"
+          @click="generate(key)">{{ label }}</button>
+      </div>
+      <p v-if="changed" role="alert">正文已变化，请关闭后重新生成。</p>
+      <p v-else-if="message || busy" role="status">{{ busy ? '生成中…' : message }}</p>
+      <template v-if="result && !changed">
+        <details v-if="action === 'polish' || action === 'correct'">
+          <summary>核对原文</summary>
+          <div style="white-space:pre-wrap">{{ selected || original }}</div>
+        </details>
+        <strong>{{ actions[action] }} · 预览</strong>
+        <div style="white-space:pre-wrap">{{ result }}</div>
+        <button type="button" @click="apply">{{ action === 'continue' ? '追加至文末' : '采用建议' }}</button>
+      </template>
+    </div>
+  </dialog>
 </template>
-
 <style scoped>
-.writing-assistant {
-  margin-top: 1rem;
-}
-
-.suggestions dt {
-  font-weight: 600;
-}
-
-.suggestions dd {
-  margin: 0.25rem 0 0.75rem;
+.assistant {
+  margin: 0 0 0 auto;
+  width: 460px;
+  max-height: 100vh;
+  height: 100vh;
+  border: 1px solid var(--border);
+  color: inherit;
 }
 </style>

@@ -13,7 +13,7 @@ FROM python:3.11-slim-bookworm
 WORKDIR /app
 COPY personal-blog-api/requirements.txt ./
 RUN python -m pip install --no-cache-dir -r requirements.txt
-COPY personal-blog-api/main.py ./
+COPY personal-blog-api/main.py personal-blog-api/blog_features.py ./
 COPY --from=frontend /build/dist ./dist
 
 # 容器启动时运行 Uvicorn，监听 Render 分配的端口。

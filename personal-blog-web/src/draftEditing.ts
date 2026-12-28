@@ -4,6 +4,9 @@ export type EditableDraft = {
   title: string
   body: string
   tags: string[]
+  summary: string
+  cover: string
+  updated_at: string | null
   status: 'draft' | 'published'
   edit_version: number
   has_revision: boolean

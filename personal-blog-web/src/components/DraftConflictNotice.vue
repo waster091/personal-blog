@@ -39,6 +39,8 @@ async function loadLatest() {
     <p v-if="message" role="status">{{ message }}</p>
     <div v-if="latest">
       <p><strong>{{ latest.title }}</strong></p>
+      <p>摘要 {{ latest.summary || '自动生成' }}</p>
+      <img v-if="latest.cover" :src="latest.cover.replace('/api/images/', '/api/admin/images/')" width="160" alt="服务器版封面" />
       <p v-if="latest.tags.length">标签 {{ latest.tags.join('、') }}</p>
       <textarea readonly aria-label="服务器版正文" :value="latest.body" rows="8"></textarea>
       <button type="button" @click="emit('reviewed', latest)">已核对，保留当前输入并继续编辑</button>

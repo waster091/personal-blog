@@ -1,73 +1,115 @@
-<!-- 公开阅读页：按文章编号取回正文，统一显示 Markdown 排版。 -->
+<!-- 文章详情：正文优先显示，推荐和阅读计数异步加载。 -->
 <script setup lang="ts">
-import { formatPostDate } from '../formatPostDate'
-import { Back } from '@element-plus/icons-vue'
-import { ref, watch } from 'vue'
-import { RouterLink, useRoute } from 'vue-router'
-// 导入同一个 Markdown 组件，让公开正文和编辑预览使用相同的渲染规则。
+import { nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import MarkdownContent from '../components/MarkdownContent.vue'
-type Post = {
-  id: number
-  title: string
-  published_at: string | null
-  body: string
-  tags: string[]
+import { api, minutes, send } from '../site'
+import { formatPostDate } from '../formatPostDate'
+
+type Link = { id: number; title: string }
+type Post = Link & { body: string; cover: string; tags: string[]; views: number; published_at: string | null }
+type Links = { previous: Link | null; next: Link | null; related: Link[] | null }
+const id = useRoute().params.id
+const post = ref<Post>()
+const links = ref<Links>()
+const message = ref('正在加载文章…')
+const feedback = ref('')
+const progress = ref(0)
+const article = ref<HTMLElement>()
+const controller = new AbortController()
+
+// 同一浏览器共用一个匿名编号。存储不可用时跳过统计，正文照常阅读。
+async function countRead(entry: Post) {
+  try {
+    let reader = localStorage.getItem('blog-reader')
+    if (!reader) {
+      reader = crypto.randomUUID()
+      localStorage.setItem('blog-reader', reader)
+    }
+    const result = await send<{ counted: boolean }>('admin/reads/' + entry.id, { reader }, 'POST')
+    if (result.counted) entry.views++
+  } catch {
+    // 统计服务故障时仍显示详情接口返回的累计值。
+  }
 }
 
-const route = useRoute()
-const post = ref<Post | null>(null)
-const message = ref('')
-
-// 切换文章时取消上一条请求，避免较慢的响应覆盖新内容。
-watch(
-  () => route.params.id,
-  async (id, _previousId, onCleanup) => {
-    const controller = new AbortController()
-    onCleanup(() => controller.abort())
-
-    post.value = null
-    message.value = '正在加载文章…'
-
-    try {
-      const response = await fetch(`/api/posts/${id}`, {
-        signal: controller.signal,
-      })
-
-      if (response.status === 404) {
-        message.value = '没有找到这篇文章。'
-        return
-      }
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`)
-      }
-
-      post.value = await response.json()
-      message.value = ''
-    } catch (error) {
-      if (controller.signal.aborted) return
-
-      message.value = '文章加载失败，请稍后重试。'
-      console.error(error)
+function track() {
+  if (!article.value) return
+  const rect = article.value.getBoundingClientRect()
+  const length = rect.height - window.innerHeight + 90
+  progress.value = length <= 0 ? 100 : Math.min(100, Math.max(0, (90 - rect.top) / length * 100))
+}
+function top() {
+  window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+async function share(native: boolean) {
+  const url = location.href
+  try {
+    if (native && navigator.share) {
+      await navigator.share({ title: post.value?.title, url })
+    } else {
+      await navigator.clipboard.writeText(url)
+      feedback.value = '已复制链接'
     }
-  },
-  { immediate: true },
-)
-</script>
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') return
+    window.prompt('复制文章链接', url)
+  }
+}
 
+const observer = new ResizeObserver(track)
+onMounted(async () => {
+  const options = { signal: controller.signal }
+  try {
+    post.value = await api<Post>('posts/' + id, options)
+    if (controller.signal.aborted) return
+    void countRead(post.value)
+    void api<Links>('posts/' + id + '/links', options).then(data => { links.value = data }).catch(() => {
+      feedback.value = '推荐暂时无法加载'
+    })
+    await nextTick()
+    if (article.value) observer.observe(article.value)
+    window.addEventListener('scroll', track, { passive: true, ...options })
+    track()
+  } catch (error) {
+    message.value = String(error)
+  }
+})
+onUnmounted(() => {
+  observer.disconnect()
+  controller.abort()
+})
+</script>
 <template>
-  <div class="container reading">
-    <RouterLink class="back-link" to="/"><Back aria-hidden="true" />返回首页</RouterLink>
-    <article v-if="post" class="paper">
-      <h1>{{ post.title }}</h1>
-      <small v-if="post.published_at">发布于 <time :datetime="post.published_at">{{ formatPostDate(post.published_at) }}</time></small>
-      <!-- 点击标签后打开对应的文章列表。 -->
-      <p v-if="post.tags?.length">
-        <RouterLink v-for="tag in post.tags" :key="tag" class="text-link"
-          :to="{ path: '/', query: { tag } }">#{{ tag }} </RouterLink>
-      </p>
+  <div v-if="post" class="container detail-layout">
+    <progress :value="progress" max="100" aria-label="阅读进度"></progress>
+    <aside class="stack reader-actions">
+      <RouterLink to="/">返回首页</RouterLink>
+      <button @click="share(true)">分享</button>
+      <button @click="share(false)">复制链接</button>
+      <button @click="top">回到顶部</button>
+      <small role="status">{{ feedback }}</small>
+    </aside>
+    <article ref="article" class="article-grid">
+      <header class="paper panel stack">
+        <h1>{{ post.title }}</h1>
+        <small>
+          {{ post.published_at && formatPostDate(post.published_at) }} · {{ post.views }} 次阅读 ·
+          约 {{ minutes(post.body.replace(/\s/g, '').length) }} 分钟
+        </small>
+        <div class="controls" v-if="post.tags.length">
+          <RouterLink v-for="tag in post.tags" :key="tag" :to="{ path: '/', query: { tag } }">#{{ tag }}</RouterLink>
+        </div>
+        <img v-if="post.cover" :src="post.cover" alt="" style="width:100%" />
+      </header>
       <MarkdownContent :source="post.body" show-contents />
+      <footer v-if="links" class="paper panel stack">
+        <RouterLink v-if="links.previous" :to="'/post/'+links.previous.id">上一篇 · {{ links.previous.title }}</RouterLink>
+        <RouterLink v-if="links.next" :to="'/post/'+links.next.id">下一篇 · {{ links.next.title }}</RouterLink>
+        <strong v-if="links.related?.length">相关文章</strong>
+        <RouterLink v-for="item in links.related" :key="item.id" :to="'/post/'+item.id">{{ item.title }}</RouterLink>
+      </footer>
     </article>
-    <p v-else class="notice" role="status">{{ message }}</p>
   </div>
+  <p v-else class="container notice" role="status">{{ message }}</p>
 </template>

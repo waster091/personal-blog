@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from psycopg.conninfo import conninfo_to_dict
 from pydantic import BaseModel, Field
 
+from blog_features import ImageURL, ImageRecord, Site
 from main import BLOG_IMAGE_FILENAME, BLOG_IMAGE_LINK, MAX_IMAGE_SIZE, detect_image_extension
 
 
@@ -29,6 +30,10 @@ class PostMetadata(BaseModel):
     deleted_at: datetime | None
     revision_title: str | None
     revision_tags: list[str] | None
+    summary: str = ""
+    cover: ImageURL = ""
+    revision_summary: str | None = None
+    revision_cover: ImageURL | None = None
 
 
 def validate_local_database(database_url: str) -> None:
@@ -63,6 +68,12 @@ def restore_backup(archive_path: Path, database_url: str, images_dir: Path) -> t
             raise ValueError("备份记录了缺失配图，请先补齐原图后重新导出")
 
         images: set[str] = set()
+        # 旧版 ZIP 没有图库或资料，仍从正文收集图片。
+        site = Site.model_validate(manifest["site"]) if "site" in manifest else None
+        gallery = [ImageRecord.model_validate(item) for item in manifest.get("images", [])]
+        images.update(item.url.split("/")[-1] for item in gallery)
+        if site:
+            images.update(url.split("/")[-1] for url in (site.avatar, site.background) if url)
         posts = []
         for name in names:
             match = METADATA_PATH.fullmatch(name)
@@ -78,6 +89,7 @@ def restore_backup(archive_path: Path, database_url: str, images_dir: Path) -> t
                 if post.status != "published" or post.revision_tags is None:
                     raise ValueError(f"{name} 的修改稿状态无效")
                 revision = read_post_body(archive, f"{folder}/revision.md", post.revision_title, images)
+            images.update(url.split("/")[-1] for url in (post.cover, post.revision_cover) if url)
             posts.append((post, body, revision))
         if manifest["post_count"] != len(posts):
             raise ValueError("备份清单和实际文章数不一致")
@@ -108,19 +120,39 @@ def restore_backup(archive_path: Path, database_url: str, images_dir: Path) -> t
                         if existing.read(MAX_IMAGE_SIZE + 1) != data:
                             raise ValueError(f"图片目录已有不同内容的同名文件：{name}") from None
 
+            # 先还原原始名称与隐藏标记，再补齐旧备份中只有链接的图片。
+            if site:
+                connection.execute("""
+                    UPDATE blog_site SET nickname=%(nickname)s, avatar=%(avatar)s, bio=%(bio)s,
+                        github=%(github)s, background=%(background)s, signature=%(signature)s,
+                        show_banner=%(show_banner)s, show_profile=%(show_profile)s, show_tags=%(show_tags)s
+                """, site.model_dump())
+            for item in gallery:
+                connection.execute("INSERT INTO blog_images(url,name,hidden) VALUES (%s,%s,%s)",
+                                   (item.url, item.name, item.hidden))
+            for filename in images:
+                connection.execute("INSERT INTO blog_images(url,name) VALUES (%s,%s) ON CONFLICT DO NOTHING",
+                                   (f"/api/images/{filename}", filename))
+
             for post, body, revision in posts:
                 connection.execute(
                     """
-                    INSERT INTO posts (id, title, body, status, tags, published_at, updated_at, deleted_at)
-                    OVERRIDING SYSTEM VALUE VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO posts (id, title, body, status, tags, published_at, updated_at, deleted_at, summary, cover)
+                    OVERRIDING SYSTEM VALUE VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
-                    (post.id, post.title, body, post.status, post.tags, post.published_at, post.updated_at, post.deleted_at),
+                    (post.id, post.title, body, post.status, post.tags, post.published_at, post.updated_at,
+                     post.deleted_at, post.summary, post.cover),
                 )
                 if revision is not None:
                     connection.execute(
-                        "INSERT INTO post_revisions (post_id, title, body, tags) VALUES (%s, %s, %s, %s)",
-                        (post.id, post.revision_title, revision, post.revision_tags),
+                        "INSERT INTO post_revisions (post_id, title, body, tags, summary, cover) VALUES (%s, %s, %s, %s, %s, %s)",
+                        (post.id, post.revision_title, revision, post.revision_tags,
+                         post.revision_summary or "", post.revision_cover or ""),
                     )
+
+            for item in manifest.get("reads", []):
+                connection.execute("INSERT INTO blog_reads(post_id,day,views) VALUES (%s,%s,%s)",
+                                   (item["post_id"], item["day"], item["views"]))
 
             # 后续新建文章时从当前最大编号之后继续分配。
             if posts:

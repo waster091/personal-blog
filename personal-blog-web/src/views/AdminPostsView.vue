@@ -1,11 +1,12 @@
 <!-- 后台文章列表页：按标题和状态筛选文章，支持批量添加、发布、下架和删除。 -->
 <script setup lang="ts">
+import { refreshSite } from '../site'
 import { downloadBackup } from '../downloadBackup'
 import { formatPostDate } from '../formatPostDate'
 import { computed, onMounted, ref, watch } from 'vue'
 import { EditPen } from '@element-plus/icons-vue'
 import { ElInput } from 'element-plus/es/components/input/index'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRoute } from 'vue-router'
 
 // 定义后台列表接口返回的每条文章摘要。
 type PostSummary = {
@@ -14,6 +15,7 @@ type PostSummary = {
   updated_at: string | null
   status: 'draft' | 'published'
   has_revision: boolean
+  tags: string[]
 }
 
 type PostFilter = 'all' | PostSummary['status'] | 'revision'
@@ -25,7 +27,10 @@ const isLoading = ref(true)
 const errorMessage = ref('')
 
 // 在已加载的列表里同时按标题和状态筛选。
+const backup = Boolean(useRoute().meta.backup)
 const titleQuery = ref('')
+const tagFilter = ref('')
+const tags = computed(() => [...new Set(posts.value.flatMap(post => post.tags))].sort())
 const statusFilter = ref<PostFilter>('all')
 const visiblePosts = computed(() => {
   const title = titleQuery.value.trim().toLowerCase()
@@ -33,7 +38,7 @@ const visiblePosts = computed(() => {
     const matchesStatus = statusFilter.value === 'revision'
       ? post.status === 'published' && post.has_revision
       : statusFilter.value === 'all' || post.status === statusFilter.value
-    return matchesStatus && post.title.toLowerCase().includes(title)
+    return matchesStatus && (!tagFilter.value || post.tags.includes(tagFilter.value)) && post.title.toLowerCase().includes(title)
   })
 })
 
@@ -50,7 +55,7 @@ const selectedPublishedIds = computed(() =>
   selectedPosts.value.filter(post => post.status === 'published').map(post => post.id),
 )
 
-watch([titleQuery, statusFilter], () => {
+watch([titleQuery, statusFilter, tagFilter], () => {
   selectedPostIds.value = []
 })
 
@@ -153,6 +158,7 @@ async function unpublishPost(post: PostSummary) {
 
     // 下架时可能把修改稿的标题带入草稿，重新读取列表可拿到最新标题和状态。
     selectedPostIds.value = selectedPostIds.value.filter(id => id !== post.id)
+    void refreshSite()
     await loadPosts()
   } catch {
     unpublishErrorMessage.value = '连接后端失败，请稍后重试。'
@@ -192,6 +198,9 @@ async function createDrafts() {
 
     const result: { items: { id: number }[] } = await response.json()
     batchTitles.value = ''
+    tagFilter.value = ''
+    titleQuery.value = ''
+    statusFilter.value = 'all'
     batchMessage.value = `已添加 ${result.items.length} 篇草稿。`
     await loadPosts()
   } catch {
@@ -246,6 +255,7 @@ async function applyBatchAction(action: BatchPostAction) {
     if (action === 'delete') {
       posts.value = posts.value.filter(post => !changedIds.has(post.id))
     } else {
+      void refreshSite()
       await loadPosts()
     }
     batchMessage.value = `已${label} ${result.ids.length} 篇${item}。`
@@ -260,7 +270,7 @@ async function applyBatchAction(action: BatchPostAction) {
 const exporting = ref(false)
 const exportMessage = ref('')
 
-async function exportPosts(postId?: number) {
+async function exportPosts(postId?: number | number[]) {
   if (exporting.value) return
   exporting.value = true
   exportMessage.value = '正在打包文章和配图…'
@@ -280,11 +290,11 @@ onMounted(loadPosts)
 <template>
   <section class="container workspace">
     <div class="workspace-bar">
-      <h1>文章管理</h1>
+      <h1>{{ backup ? '数据备份' : '文章管理' }}</h1>
       <button v-if="!isLoading && !errorMessage" type="button" :disabled="exporting" @click="exportPosts()">
         下载全站备份
       </button>
-      <RouterLink v-if="!isLoading && !errorMessage" class="write-link" to="/admin/posts/new">
+      <RouterLink v-if="!backup && !isLoading && !errorMessage" class="write-link" to="/admin/posts/new">
         <EditPen aria-hidden="true" />新建草稿
       </RouterLink>
     </div>
@@ -294,6 +304,10 @@ onMounted(loadPosts)
       <div class="editor-actions admin-post-controls">
         <ElInput v-model="titleQuery" class="search-field" clearable
           aria-label="搜索文章标题" placeholder="搜索文章标题…" :disabled="isChangingPosts" />
+        <select v-model="tagFilter" class="admin-status-filter" aria-label="按标签筛选" :disabled="isChangingPosts">
+          <option value="">全部标签</option>
+          <option v-for="tag in tags" :key="tag">{{ tag }}</option>
+        </select>
         <select v-model="statusFilter" class="admin-status-filter" aria-label="按文章状态筛选"
           :disabled="isChangingPosts">
           <option value="all">全部文章</option>
@@ -305,27 +319,36 @@ onMounted(loadPosts)
 
       <!-- 始终展示批量操作入口，并用数量标明各按钮会处理哪些选中项。 -->
       <div class="editor-actions admin-post-controls" role="group" aria-label="文章工具">
-        <RouterLink class="text-link" to="/admin/trash">草稿回收站</RouterLink>
-        <details>
-          <summary>批量添加</summary>
-          <form @submit.prevent="createDrafts">
-            <label for="batch-titles">每行输入一个草稿标题</label>
-            <textarea id="batch-titles" v-model="batchTitles" rows="4" :disabled="isChangingPosts"></textarea>
-            <button type="submit" :disabled="isChangingPosts">添加草稿</button>
-          </form>
-        </details>
-        <button type="button" :disabled="isChangingPosts || !selectedDraftIds.length"
-          @click="applyBatchAction('publish')">
-          批量发布（{{ selectedDraftIds.length }}）
+        <button type="button" :disabled="!visiblePosts.length || isChangingPosts"
+          @click="selectedPostIds = selectedPosts.length === visiblePosts.length ? [] : visiblePosts.map(p => p.id)">
+          {{ selectedPosts.length && selectedPosts.length === visiblePosts.length ? '取消全选' : '全选筛选结果' }}
         </button>
-        <button type="button" :disabled="isChangingPosts || !selectedPublishedIds.length"
-          @click="applyBatchAction('unpublish')">
-          批量下架（{{ selectedPublishedIds.length }}）
-        </button>
-        <button type="button" :disabled="isChangingPosts || !selectedDraftIds.length"
-          @click="applyBatchAction('delete')">
-          批量删除（{{ selectedDraftIds.length }}）
-        </button>
+        <button type="button" :disabled="!selectedPosts.length || exporting || selectedPosts.length > 100"
+          @click="exportPosts(selectedPostIds)">导出选中</button>
+        <span v-if="selectedPosts.length > 100">单次最多导出 100 篇</span>
+        <template v-if="!backup">
+          <RouterLink class="text-link" to="/admin/trash">草稿回收站</RouterLink>
+          <details>
+            <summary>批量添加</summary>
+            <form @submit.prevent="createDrafts">
+              <label for="batch-titles">每行输入一个草稿标题</label>
+              <textarea id="batch-titles" v-model="batchTitles" rows="4" :disabled="isChangingPosts"></textarea>
+              <button type="submit" :disabled="isChangingPosts">添加草稿</button>
+            </form>
+          </details>
+          <button type="button" :disabled="isChangingPosts || !selectedDraftIds.length"
+            @click="applyBatchAction('publish')">
+            批量发布（{{ selectedDraftIds.length }}）
+          </button>
+          <button type="button" :disabled="isChangingPosts || !selectedPublishedIds.length"
+            @click="applyBatchAction('unpublish')">
+            批量下架（{{ selectedPublishedIds.length }}）
+          </button>
+          <button type="button" :disabled="isChangingPosts || !selectedDraftIds.length"
+            @click="applyBatchAction('delete')">
+            批量删除（{{ selectedDraftIds.length }}）
+          </button>
+        </template>
         <span aria-live="polite">已选 {{ selectedPosts.length }} 篇</span>
       </div>
     </div>
@@ -354,24 +377,27 @@ onMounted(loadPosts)
         <div>
           <RouterLink class="row-title" :to="`/admin/posts/${post.id}/edit`">{{ post.title }}</RouterLink>
           <span v-if="post.status === 'published' && post.has_revision" class="state">待发布修改</span>
+          <small v-if="post.tags.length"> {{ post.tags.join(' · ') }} </small>
           <small v-if="post.updated_at">最后修改 <time :datetime="post.updated_at">{{ formatPostDate(post.updated_at) }}</time></small>
         </div>
         <div class="row-actions">
           <button type="button" :disabled="exporting" @click="exportPosts(post.id)">导出</button>
-          <RouterLink v-if="post.status === 'published'" :to="`/post/${post.id}`">查看文章</RouterLink>
-          <RouterLink :to="`/admin/posts/${post.id}/edit`">
-            {{ post.status === 'draft' ? '编辑草稿' : '编辑文章' }}
-          </RouterLink>
-          <!-- 只给草稿显示删除入口，提交期间禁用删除按钮。 -->
-          <button v-if="post.status === 'draft'" type="button" :disabled="isChangingPosts"
-            @click="deleteDraft(post)">
-            {{ deletingPostId === post.id ? '删除中…' : '删除草稿' }}
-          </button>
-          <!-- 仅对已发布文章显示下架按钮，请求期间禁用下架操作。 -->
-          <button v-if="post.status === 'published'" type="button" :disabled="isChangingPosts"
-            @click="unpublishPost(post)">
-            {{ unpublishingPostId === post.id ? '下架中…' : '下架' }}
-          </button>
+          <template v-if="!backup">
+            <RouterLink v-if="post.status === 'published'" :to="`/post/${post.id}`">查看文章</RouterLink>
+            <RouterLink :to="`/admin/posts/${post.id}/edit`">
+              {{ post.status === 'draft' ? '编辑草稿' : '编辑文章' }}
+            </RouterLink>
+            <!-- 只给草稿显示删除入口，提交期间禁用删除按钮。 -->
+            <button v-if="post.status === 'draft'" type="button" :disabled="isChangingPosts"
+              @click="deleteDraft(post)">
+              {{ deletingPostId === post.id ? '删除中…' : '删除草稿' }}
+            </button>
+            <!-- 仅对已发布文章显示下架按钮，请求期间禁用下架操作。 -->
+            <button v-if="post.status === 'published'" type="button" :disabled="isChangingPosts"
+              @click="unpublishPost(post)">
+              {{ unpublishingPostId === post.id ? '下架中…' : '下架' }}
+            </button>
+          </template>
         </div>
       </li>
     </ul>

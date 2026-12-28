@@ -94,6 +94,7 @@ async function logout() {
       <!-- 会话有效时可直接进入后台，或在这里结束会话。 -->
       <div v-else-if="currentUsername" class="login-fields">
         <p>当前管理员 {{ currentUsername }}</p>
+        <RouterLink to="/admin/dashboard">进入控制台</RouterLink>
         <RouterLink to="/admin/posts">管理文章</RouterLink>
         <ElButton :loading="isLoggingOut" @click="logout">退出登录</ElButton>
       </div>

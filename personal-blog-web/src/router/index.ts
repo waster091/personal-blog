@@ -6,8 +6,6 @@ import PostDetailView from '../views/PostDetailView.vue'
 import AdminLoginView from '../views/AdminLoginView.vue'
 // 导入新建草稿页面。
 import AdminDraftView from '../views/AdminDraftView.vue'
-// 导入按文章编号打开草稿的页面。
-import AdminEditDraftView from '../views/AdminEditDraftView.vue'
 // 导入后台文章列表页。
 import AdminPostsView from '../views/AdminPostsView.vue'
 import AdminTrashView from '../views/AdminTrashView.vue'
@@ -15,6 +13,10 @@ const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   // 打开新页面从顶部阅读，浏览器后退时恢复列表位置。
   scrollBehavior(to, _from, savedPosition) {
+    if (to.hash === '#search') {
+      document.getElementById('search')?.focus()
+      return { el: '#search', top: 100 }
+    }
     if (savedPosition) return savedPosition
     const heading = to.hash.startsWith('#article-section-')
       ? document.getElementById(to.hash.slice(1))
@@ -22,6 +24,15 @@ const router = createRouter({
     return heading ? { el: heading, top: 80 } : { top: 0 }
   },
   routes: [
+    { path: '/archive', component: () => import('../views/ArchiveView.vue') },
+    { path: '/about', component: () => import('../views/AboutView.vue') },
+    { path: '/admin', redirect: '/admin/dashboard' },
+    { path: '/admin/dashboard', component: () => import('../views/DashboardView.vue') },
+    { path: '/admin/profile', component: () => import('../views/SettingsView.vue') },
+    { path: '/admin/settings', component: () => import('../views/SettingsView.vue') },
+    { path: '/admin/images', component: () => import('../components/Gallery.vue') },
+    { path: '/admin/tags', component: () => import('../views/TagsView.vue') },
+    { path: '/admin/backup', component: AdminPostsView, meta: { backup: true } },
     {
       path: '/',
       name: 'home',
@@ -40,13 +51,15 @@ const router = createRouter({
     // 打开这个地址时，显示新建草稿表单。
     {
       path: '/admin/posts/new',
+      meta: { editor: true },
       component: AdminDraftView
     },
     // 访问 /admin/posts/:id/edit 时显示草稿编辑页。
     {
       path: '/admin/posts/:id/edit',
       name: 'admin-edit-post',
-      component: AdminEditDraftView
+      meta: { editor: true },
+      component: AdminDraftView
     },
     // 回收站集中展示已删除的草稿。
     {
