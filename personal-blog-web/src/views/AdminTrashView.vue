@@ -1,5 +1,6 @@
 <!-- 草稿回收站：列出已删除的草稿，并按原编号恢复。 -->
 <script setup lang="ts">
+import { adminFetch } from '../interaction'
 import { onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { formatPostDate } from '../formatPostDate'
@@ -13,8 +14,10 @@ const restoringId = ref<number | null>(null)
 
 // 使用管理员会话加载已删除的草稿。
 async function loadTrash() {
+  isLoading.value = true
+  loadingError.value = ''
   try {
-    const response = await fetch('/api/admin/trash')
+    const response = await adminFetch('/api/admin/trash')
     if (!response.ok) {
       loadingError.value = response.status === 401 ? '请先登录管理员账号。' : '回收站加载失败。'
       return
@@ -33,7 +36,7 @@ async function restoreDraft(post: TrashedPost) {
   restoringId.value = post.id
   message.value = ''
   try {
-    const response = await fetch(`/api/admin/trash/${post.id}/restore`, { method: 'POST' })
+    const response = await adminFetch(`/api/admin/trash/${post.id}/restore`, { method: 'POST' })
     if (response.status === 401) {
       message.value = '登录已失效，请重新登录。'
       return
@@ -66,7 +69,7 @@ onMounted(loadTrash)
     <p v-if="message" role="status">{{ message }}</p>
     <p v-if="isLoading" class="notice" role="status">正在加载回收站…</p>
     <div v-else-if="loadingError" class="notice">
-      <p role="alert">{{ loadingError }}</p>
+      <p role="alert">{{ loadingError }} <button @click="loadTrash">重试</button></p>
       <RouterLink class="text-link" to="/admin/login">管理员登录</RouterLink>
     </div>
     <p v-else-if="!posts.length" class="notice">回收站里没有草稿。</p>

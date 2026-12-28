@@ -1,7 +1,9 @@
 // 下载后台 ZIP 备份，在有权限或存储错误时保留后端提示。
-export async function downloadBackup(postId?: number | number[]) {
+import { adminFetch } from './interaction'
+
+export async function downloadBackup(postId?: number | number[], job?: string) {
   const path = typeof postId === 'number' ? '/api/admin/posts/' + postId + '/export' : '/api/admin/backup'
-  const response = await fetch(path, Array.isArray(postId) ? {
+  const response = await adminFetch(job ? '/api/admin/backups/' + job : path, Array.isArray(postId) ? {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: postId }),
   } : {})
   if (!response.ok) {
@@ -14,7 +16,7 @@ export async function downloadBackup(postId?: number | number[]) {
   const url = URL.createObjectURL(await response.blob())
   const link = document.createElement('a')
   link.href = url
-  link.download = Array.isArray(postId) ? 'selected-posts.zip' : postId === undefined ? 'blog-backup.zip' : `post-${postId}.zip`
+  link.download = job ? `blog-${job}.zip` : Array.isArray(postId) ? 'selected-posts.zip' : postId === undefined ? 'blog-backup.zip' : `post-${postId}.zip`
   document.body.append(link)
   link.click()
   link.remove()

@@ -1,5 +1,6 @@
 <!-- 保存冲突提示：查看服务器版本，确认后可以在它的基础上继续使用当前输入。 -->
 <script setup lang="ts">
+import { adminFetch } from '../interaction'
 import { ref } from 'vue'
 import type { EditableDraft } from '../draftEditing'
 
@@ -16,7 +17,7 @@ async function loadLatest() {
   latest.value = null
   message.value = ''
   try {
-    const response = await fetch(`/api/admin/posts/${props.postId}`, { cache: 'no-store' })
+    const response = await adminFetch(`/api/admin/posts/${props.postId}`, { cache: 'no-store' })
     if (!response.ok) {
       message.value = response.status === 401 ? '请重新登录后再核对。' : '无法读取最新版，请到文章管理确认状态。'
       return

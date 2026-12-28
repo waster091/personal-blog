@@ -1,4 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import ErrorPanel from '../components/ErrorPanel.vue'
+import Gallery from '../components/Gallery.vue'
 import HomeView from '../views/HomeView.vue'
 import PostDetailView from '../views/PostDetailView.vue'
 
@@ -24,13 +26,18 @@ const router = createRouter({
     return heading ? { el: heading, top: 80 } : { top: 0 }
   },
   routes: [
+    { path: '/admin/categories', component: () => import('../views/CategoriesView.vue') },
+    { path: '/admin/operations', component: () => import('../views/OperationsView.vue') },
+    { path: '/admin/read/:id', component: PostDetailView, meta: { private: true } },
+    { path: '/500', component: ErrorPanel, props: { code: 500 } },
+    { path: '/:pathMatch(.*)*', component: ErrorPanel, props: { code: 404 } },
     { path: '/archive', component: () => import('../views/ArchiveView.vue') },
     { path: '/about', component: () => import('../views/AboutView.vue') },
     { path: '/admin', redirect: '/admin/dashboard' },
     { path: '/admin/dashboard', component: () => import('../views/DashboardView.vue') },
     { path: '/admin/profile', component: () => import('../views/SettingsView.vue') },
     { path: '/admin/settings', component: () => import('../views/SettingsView.vue') },
-    { path: '/admin/images', component: () => import('../components/Gallery.vue') },
+    { path: '/admin/images', component: Gallery },
     { path: '/admin/tags', component: () => import('../views/TagsView.vue') },
     { path: '/admin/backup', component: AdminPostsView, meta: { backup: true } },
     {

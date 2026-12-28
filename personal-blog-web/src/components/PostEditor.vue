@@ -1,6 +1,10 @@
 <!-- 共用编辑器：管理写作工具、光标选区、配图、实时预览和发布按钮。 -->
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import VersionPanel from './VersionPanel.vue'
+import { parsePostTags } from '../postTags'
+import { notice } from '../interaction'
+import { api } from '../site'
+import { computed, nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
 import { ElButton } from 'element-plus/es/components/button/index'
 import { minutes, preview, upload } from '../site'
 import type { EditableDraft } from '../draftEditing'
@@ -12,10 +16,13 @@ const props = defineProps<{
   saved?: EditableDraft
   dirty: boolean
   busy: boolean
+  saving: boolean
   conflict: boolean
   message: string
 }>()
-const emit = defineEmits<{ action: [kind: 'save' | 'publish' | 'discard']; changed: [] }>()
+const emit = defineEmits<{ action: [kind: 'save' | 'publish' | 'discard' | 'restore', restoreId?: number]; changed: [] }>()
+const category = defineModel<number | null>('category', { required: true })
+const categories = ref<{ id: number; name: string }[]>([])
 const title = defineModel<string>('title', { required: true })
 const body = defineModel<string>('body', { required: true })
 const tags = defineModel<string>('tags', { required: true })
@@ -23,7 +30,7 @@ const cover = defineModel<string>('cover', { required: true })
 const summary = defineModel<string>('summary', { required: true })
 const uploading = defineModel<boolean>('uploading', { required: true })
 const published = computed(() => props.saved?.status === 'published')
-const locked = computed(() => props.conflict || props.busy || uploading.value)
+const locked = computed(() => props.conflict || props.busy || props.saving || uploading.value)
 const count = computed(() => Array.from(body.value.replace(/\s/g, '')).length)
 const mode = ref<'edit' | 'split' | 'preview'>('split')
 const full = ref(false)
@@ -45,7 +52,7 @@ const previewBody = computed(() => body.value.replace(
 watch(() => props.conflict, (conflict) => {
   if (conflict) full.value = false
 })
-watch([title, body, tags, summary, cover], () => {
+watch([title, body, tags, summary, cover, category], () => {
   if (!props.busy) {
     error.value = ''
     emit('changed')
@@ -90,6 +97,27 @@ async function uploadBody(event: Event) {
     uploading.value = false
   }
 }
+// 只在正文中处理格式快捷键。保存快捷键适用于整张表单。
+function shortcuts(event: KeyboardEvent) {
+  if (!(event.ctrlKey || event.metaKey) || event.isComposing || event.altKey ||
+      document.querySelector('dialog[open], .el-message-box, .history')) return
+  const key = event.key.toLowerCase()
+  if (key === 's') {
+    event.preventDefault()
+    if (!locked.value) emit('action', 'save')
+  } else if ((key === 'b' || key === 'i') && event.target === input.value) {
+    event.preventDefault()
+    remember()
+    const marker = key === 'b' ? '**' : '*'
+    void insert(marker, marker)
+  }
+}
+onMounted(() => {
+  window.addEventListener('keydown', shortcuts)
+  void api<typeof categories.value>('admin/categories').then(data => { categories.value = data })
+    .catch(error => notice.error(String(error)))
+})
+onUnmounted(() => window.removeEventListener('keydown', shortcuts))
 </script>
 
 <template>
@@ -97,24 +125,32 @@ async function uploadBody(event: Event) {
     <div class="controls editor-top">
       <RouterLink to="/admin/posts">返回</RouterLink>
       <strong>{{ published ? '编辑文章' : saved ? '编辑草稿' : '写文章' }}</strong>
-      <span role="status">{{ uploading ? '上传中…' : busy ? '处理中…' : dirty ? '未保存' : saved ? '已保存' : '' }}</span>
-      <RouterLink v-if="published && saved" :to="'/post/'+saved.id">查看文章</RouterLink>
+      <span role="status">{{ uploading ? '上传中…' : saving ? '保存中…' : busy ? '处理中…' : dirty && !title.trim() ? '填写标题后自动保存' : dirty ? '未保存' : saved ? '已保存' : '' }}</span>
+      <RouterLink v-if="published && saved" :to="(saved.private ? '/admin/read/' : '/post/')+saved.id">查看文章</RouterLink>
       <button v-if="saved?.has_revision" type="button" :disabled="locked" @click="emit('action','discard')">丢弃待发布修改</button>
+      <VersionPanel v-if="saved" :disabled="locked" :categories="categories"
+        :current="{ ...saved, title, body, cover, summary, category_id: category, tags: parsePostTags(tags) }"
+        @restore="emit('action','restore',$event)" />
       <ElButton :disabled="busy || uploading" @click="ai?.open()">AI 写作助手</ElButton>
-      <ElButton :disabled="locked || (!dirty && !!saved)" @click="emit('action','save')">
+      <ElButton :disabled="locked || !title.trim()" @click="emit('action','save')">
         {{ published ? '保存修改稿' : '保存草稿' }}
       </ElButton>
       <ElButton type="primary" :disabled="locked || (published && !dirty && !saved?.has_revision)" @click="emit('action','publish')">
-        {{ published ? '发布更新' : '发布' }}
+        {{ saved?.private ? '保存为私密文章' : published ? '发布更新' : '发布' }}
       </ElButton>
       <button type="button" @click="full = !full">{{ full ? '退出全屏' : '全屏' }}</button>
     </div>
+    <p v-if="saved?.due_at">已预约 {{ new Date(saved.due_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}) }}（北京时间），继续编辑会保留为待发布修改。</p>
     <p v-if="message" role="status">{{ message }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <fieldset class="editor paper" :disabled="busy || uploading">
       <input class="editor-title" v-model="title" placeholder="输入文章标题" aria-label="标题" maxlength="200" />
       <div class="metadata">
         <input v-model="summary" placeholder="文章摘要，留空时自动截取正文" maxlength="500" aria-label="文章摘要" />
+        <select v-model="category" aria-label="文章分类">
+          <option :value="null">未分类</option>
+          <option v-for="item in categories" :key="item.id" :value="item.id">{{ item.name }}</option>
+        </select>
         <input v-model="tags" placeholder="标签，用逗号分隔" aria-label="标签" />
         <img v-if="cover" :src="preview(cover)" alt="封面" height="42" />
         <ImagePicker @select="cover = $event">{{ cover ? '更换封面' : '添加封面' }}</ImagePicker>

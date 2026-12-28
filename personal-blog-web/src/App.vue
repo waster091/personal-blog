@@ -1,5 +1,6 @@
 <!-- 站点外框：公共导航和后台菜单共用登录状态，写作时让出侧栏空间。 -->
 <script setup lang="ts">
+import ReLogin from './components/ReLogin.vue'
 import { computed, onMounted, ref, watchEffect } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import { useAdminSession } from './composables/useAdminSession'
@@ -18,6 +19,7 @@ const message = ref('')
 const links = [
   ['dashboard', '控制台'], ['posts', '文章管理'], ['posts/new', '写文章'],
   ['tags', '标签管理'], ['images', '图片管理'], ['trash', '回收站'],
+  ['categories', '分类管理'], ['operations', '运行与安全'],
   ['backup', '数据备份'], ['profile', '个人资料'], ['settings', '网站设置'],
 ] as const
 
@@ -44,6 +46,7 @@ async function logout() {
 </script>
 
 <template>
+  <ReLogin />
   <header class="site-header">
     <nav class="container navbar" aria-label="网站导航">
       <RouterLink class="brand" to="/">{{ siteName }}</RouterLink>

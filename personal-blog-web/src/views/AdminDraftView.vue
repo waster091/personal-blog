@@ -1,6 +1,8 @@
 <!-- 新建和编辑共用的写作页：按版本保存，支持首次直接发布、更新和丢弃修改。 -->
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { adminFetch, confirmAction, notice } from '../interaction'
+import { ElSkeleton } from 'element-plus/es/components/skeleton/index'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import PostEditor from '../components/PostEditor.vue'
 import DraftRecoveryPrompt from '../components/DraftRecoveryPrompt.vue'
@@ -15,13 +17,23 @@ import { api, refreshSite } from '../site'
 const route = useRoute()
 const router = useRouter()
 const { currentUsername } = useAdminSession()
-const emptyText = { title: '', body: '', tags: '', summary: '', cover: '' }
+const emptyText = { title: '', body: '', tags: '', summary: '', cover: '', category_id: null as number | null }
 const form = ref({ ...emptyText })
 const saved = ref<EditableDraft>()
 const firstRequest = ref<string>()
 const version = ref<number>()
 const conflict = ref(false)
 const busy = ref(false)
+const saving = ref(false)
+const retryLoad = ref(0)
+let autoTimer: number | undefined
+let lastInput = 0
+let active = true
+let autoFailed = false
+onBeforeUnmount(() => {
+  active = false
+  clearTimeout(autoTimer)
+})
 const uploading = ref(false)
 const loading = ref(false)
 const editorKey = ref(0)
@@ -31,7 +43,7 @@ const published = computed(() => saved.value?.status === 'published')
 const changes = computed(() => {
   const current = saved.value
   if (!current) return Object.values(form.value).some(Boolean)
-  return form.value.title !== current.title || form.value.body !== current.body ||
+  return form.value.category_id !== current.category_id || form.value.title.trim() !== current.title || form.value.body !== current.body ||
     form.value.cover !== current.cover || form.value.summary !== current.summary ||
     JSON.stringify(parsePostTags(form.value.tags)) !== JSON.stringify(current.tags)
 })
@@ -64,7 +76,7 @@ function accept(post: EditableDraft) {
   version.value = post.edit_version
   form.value = {
     title: post.title, body: post.body, tags: post.tags.join(', '),
-    cover: post.cover, summary: post.summary,
+    cover: post.cover, summary: post.summary, category_id: post.category_id,
   }
 }
 
@@ -79,12 +91,14 @@ function reviewed(latest: EditableDraft) {
 onBeforeRouteUpdate((to, from) => {
   if (to.path === from.path && to.query.draft === from.query.draft) return
   if (saved.value && to.path === from.path && to.query.draft === String(saved.value.id)) return
-  if (busy.value || uploading.value) return false
-  return !changes.value || window.confirm('有未保存的修改，确定切换文章吗？')
+  if (busy.value || saving.value || uploading.value) return false
+  return !changes.value || confirmAction('有未保存的修改，确定切换文章吗？')
 })
 
-watch(() => route.params.id ?? route.query.draft, async (id, _, onCleanup) => {
+watch([() => route.params.id ?? route.query.draft, retryLoad], async ([id], _, onCleanup) => {
   if (id && id === String(saved.value?.id)) return
+  clearTimeout(autoTimer)
+  autoFailed = false
   editorKey.value++
   saved.value = undefined
   firstRequest.value = undefined
@@ -114,7 +128,7 @@ watch(() => route.params.id ?? route.query.draft, async (id, _, onCleanup) => {
 
 // 版本冲突交给核对面板处理，其余失败保留本地内容。
 async function write<T>(path: string, options: RequestInit): Promise<T> {
-  const response = await fetch('/api/admin/posts' + path, options)
+  const response = await adminFetch('/api/admin/posts' + path, options)
   if (await isEditConflict(response)) {
     conflict.value = true
     throw Error('请核对服务器版本。')
@@ -129,10 +143,11 @@ async function write<T>(path: string, options: RequestInit): Promise<T> {
 }
 
 // 首次请求重试使用同一编号。若找回的草稿和本次输入不同，停止发布并展示冲突。
-async function persist() {
+async function persist(auto = false, restoreId?: number) {
+  const before = JSON.stringify(form.value)
   const id = saved.value?.id
   const outgoing = {
-    ...form.value, title: form.value.title.trim(), tags: parsePostTags(form.value.tags),
+    ...form.value, auto, restore_id: restoreId, title: form.value.title.trim(), tags: parsePostTags(form.value.tags),
     expected_version: version.value,
   }
   if (!outgoing.title) throw Error('请输入文章标题。')
@@ -145,30 +160,57 @@ async function persist() {
   const result = await write<EditableDraft>(id ? '/' + id : '', {
     method: id ? 'PUT' : 'POST', headers, body: JSON.stringify(outgoing),
   })
+  if (!active) return
   const input = form.value
+  const typedDuringSave = JSON.stringify(input) !== before
   clear()
   firstRequest.value = undefined
-  accept(result)
-  if (result.title !== outgoing.title || result.body !== outgoing.body ||
+  saved.value = result
+  version.value = result.edit_version
+  if (!typedDuringSave && !auto) accept(result)
+  if (!restoreId && (result.category_id !== outgoing.category_id || result.title !== outgoing.title || result.body !== outgoing.body ||
       result.cover !== outgoing.cover || result.summary !== outgoing.summary ||
-      JSON.stringify(result.tags) !== JSON.stringify(outgoing.tags)) {
+      JSON.stringify(result.tags) !== JSON.stringify(outgoing.tags))) {
     form.value = input
     conflict.value = true
   }
   if (!id && router.currentRoute.value === page) {
     await router.replace({ query: { draft: String(result.id) } })
   }
-  message.value = conflict.value ? '已找回旧草稿，请核对。' : published.value ? '修改稿已保存。' : '草稿已保存。'
+  if (conflict.value) message.value = '已找回旧草稿，请核对。'
+  else if (typedDuringSave) message.value = '上次保存成功，正在编辑新内容。'
+  else if (restoreId) message.value = '已恢复历史版本。'
+  else if (auto) message.value = '已自动保存。'
+  else message.value = published.value ? '修改稿已保存。' : '草稿已保存。'
 }
 
+// 每次输入重新计时。上一请求完成后，只保存当前最新的输入。
+function queueSave() {
+  clearTimeout(autoTimer)
+  if (!active || !changes.value || !form.value.title.trim() || autoFailed ||
+      busy.value || saving.value || uploading.value || pending.value || conflict.value || loading.value) return
+  autoTimer = window.setTimeout(() => void execute('auto'), Math.max(0, lastInput + 3000 - Date.now()))
+}
+watch(form, () => {
+  lastInput = Date.now()
+  autoFailed = false
+  queueSave()
+}, { deep: true, flush: 'post' })
+watch([uploading, pending, conflict], queueSave, { flush: 'post' })
+
 // 保存成功才发布，后一步失败时保留已保存的版本，可以再次点击发布。
-async function execute(action: 'save' | 'publish' | 'discard') {
+async function execute(action: 'save' | 'publish' | 'discard' | 'restore' | 'auto', restoreId?: number) {
+  if (saving.value || !active) return
+  clearTimeout(autoTimer)
   if (busy.value || uploading.value || conflict.value || pending.value) return
-  busy.value = true
+  if (action === 'auto' && (!changes.value || !form.value.title.trim())) return
+  saving.value = action === 'auto' || action === 'save'
+  busy.value = !saving.value
+  autoFailed = false
   message.value = ''
   try {
     if (action === 'discard') {
-      if (!saved.value?.has_revision || !confirm('确定丢弃修改稿和未保存的输入，并恢复公开版吗？')) return
+      if (!saved.value?.has_revision || !await confirmAction('确定丢弃修改稿、未保存输入和预约，并恢复公开版吗？')) return
       const restored = await write<EditableDraft>(`/${saved.value.id}/revision?expected_version=${version.value}`,
         { method: 'DELETE' })
       clear()
@@ -176,31 +218,43 @@ async function execute(action: 'save' | 'publish' | 'discard') {
       message.value = '已恢复公开版。'
       return
     }
-    if (changes.value || !saved.value) await persist()
+    if (action === 'publish' && saved.value?.due_at &&
+        !await confirmAction('立即发布当前内容并取消原预约？')) return
+    // 恢复时把当前输入和历史编号一次发送，由后端在同一事务内留档并恢复。
+    if (action === 'restore' && restoreId) await persist(false, restoreId)
+    else if (changes.value || !saved.value || action === 'save') await persist(action === 'auto')
+    if (!active || conflict.value) return
+    if (action === 'save' || action === 'restore') notice.success(message.value)
     const post = saved.value
-    if (action !== 'publish' || !post || conflict.value) return
+    if (action !== 'publish' || !post || conflict.value || changes.value) return
     const command = published.value ? 'publish-update' : 'publish'
     const result = await write<Pick<EditableDraft, 'edit_version' | 'updated_at'>>(
       `/${post.id}/${command}?expected_version=${version.value}`, { method: 'POST' })
     accept({ ...post, ...result, status: 'published', has_revision: false })
     message.value = command === 'publish' ? '文章已发布。' : '更新已发布。'
+    notice.success(message.value)
     void refreshSite()
   } catch (error) {
+    autoFailed = true
     message.value += error instanceof TypeError ? '请求中断，请确认文章状态后重试。' : String(error)
   } finally {
     busy.value = false
+    saving.value = false
+    queueSave()
   }
 }
 </script>
 
 <template>
   <section class="container workspace writer">
-    <p v-if="loading || failure" class="notice">{{ failure || '正在加载文章…' }}</p>
+    <ElSkeleton v-if="loading" animated :rows="8" />
+    <p v-else-if="failure" class="notice">{{ failure }} <button @click="retryLoad++">重试</button></p>
     <template v-else>
       <DraftRecoveryPrompt :pending="Boolean(pending)" :unavailable="unavailable" @restore="restore" @discard="clear" />
       <DraftConflictNotice v-if="conflict && saved" :post-id="saved.id" @reviewed="reviewed" />
       <PostEditor :key="editorKey"
         v-model:title="form.title" v-model:body="form.body" v-model:tags="form.tags"
+        v-model:category="form.category_id" :saving="saving"
         v-model:summary="form.summary" v-model:cover="form.cover" v-model:uploading="uploading"
         :dirty="changes" :busy="busy || Boolean(pending)" :conflict="conflict" :saved="saved"
         :message="message" @action="execute" @changed="clearMessage" />

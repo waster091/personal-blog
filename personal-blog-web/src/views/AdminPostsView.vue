@@ -1,6 +1,11 @@
 <!-- 后台文章列表页：按标题和状态筛选文章，支持批量添加、发布、下架和删除。 -->
 <script setup lang="ts">
-import { refreshSite } from '../site'
+import { adminFetch, confirmAction, notice } from '../interaction'
+import { ElSkeleton } from 'element-plus/es/components/skeleton/index'
+import { readMarkdown } from '../markdownImport'
+import SchedulePanel from '../components/SchedulePanel.vue'
+import BackupJobs from '../components/BackupJobs.vue'
+import { send, refreshSite } from '../site'
 import { downloadBackup } from '../downloadBackup'
 import { formatPostDate } from '../formatPostDate'
 import { computed, onMounted, ref, watch } from 'vue'
@@ -11,6 +16,11 @@ import { RouterLink, useRoute } from 'vue-router'
 // 定义后台列表接口返回的每条文章摘要。
 type PostSummary = {
   id: number
+  due_at: string | null
+  edit_version: number
+  private: boolean
+  pinned: boolean
+  category_id: number | null
   title: string
   updated_at: string | null
   status: 'draft' | 'published'
@@ -18,7 +28,7 @@ type PostSummary = {
   tags: string[]
 }
 
-type PostFilter = 'all' | PostSummary['status'] | 'revision'
+type PostFilter = 'all' | PostSummary['status'] | 'revision' | 'private' | 'scheduled' | 'pinned'
 type BatchPostAction = 'delete' | 'publish' | 'unpublish'
 
 // 保存文章列表、加载状态和错误提示。
@@ -35,9 +45,10 @@ const statusFilter = ref<PostFilter>('all')
 const visiblePosts = computed(() => {
   const title = titleQuery.value.trim().toLowerCase()
   return posts.value.filter(post => {
-    const matchesStatus = statusFilter.value === 'revision'
-      ? post.status === 'published' && post.has_revision
-      : statusFilter.value === 'all' || post.status === statusFilter.value
+    const matchesStatus = {
+      all: true, private: post.private, scheduled: Boolean(post.due_at), pinned: post.pinned,
+      revision: post.has_revision, published: post.status === 'published', draft: post.status === 'draft',
+    }[statusFilter.value]
     return matchesStatus && (!tagFilter.value || post.tags.includes(tagFilter.value)) && post.title.toLowerCase().includes(title)
   })
 })
@@ -63,7 +74,7 @@ watch([titleQuery, statusFilter, tagFilter], () => {
 async function loadPosts() {
   errorMessage.value = ''
   try {
-    const response = await fetch('/api/admin/posts')
+    const response = await adminFetch('/api/admin/posts')
 
     if (response.status === 401) {
       errorMessage.value = '请先登录管理员账号。'
@@ -91,13 +102,13 @@ const deleteErrorMessage = ref('')
 // 确认后调用删除接口，成功后从页面列表移除草稿。
 async function deleteDraft(post: PostSummary) {
   if (isChangingPosts.value) return
-  if (!window.confirm(`确定把草稿「${post.title}」移入回收站吗？`)) return
+  if (!await confirmAction(`确定把草稿「${post.title}」移入回收站吗？`)) return
 
   deleteErrorMessage.value = ''
   deletingPostId.value = post.id
 
   try {
-    const response = await fetch(`/api/admin/posts/${post.id}`, {
+    const response = await adminFetch(`/api/admin/posts/${post.id}`, {
       method: 'DELETE',
     })
 
@@ -131,7 +142,7 @@ const unpublishErrorMessage = ref('')
 async function unpublishPost(post: PostSummary) {
   if (isChangingPosts.value) return
 
-  if (!window.confirm(`确定下架「${post.title}」吗？下架后访客将无法查看。`)) {
+  if (!await confirmAction(`确定下架「${post.title}」吗？下架后访客将无法查看。`)) {
     return
   }
 
@@ -139,7 +150,7 @@ async function unpublishPost(post: PostSummary) {
   unpublishingPostId.value = post.id
 
   try {
-    const response = await fetch(`/api/admin/posts/${post.id}/unpublish`, {
+    const response = await adminFetch(`/api/admin/posts/${post.id}/unpublish`, {
       method: 'POST',
     })
 
@@ -168,7 +179,7 @@ async function unpublishPost(post: PostSummary) {
 }
 // 记录批量操作状态，避免重复提交或同时发起另一次修改。
 const batchTitles = ref('')
-const batchAction = ref<'create' | BatchPostAction | null>(null)
+const batchAction = ref<'create' | 'manage' | BatchPostAction | null>(null)
 const batchMessage = ref('')
 const isChangingPosts = computed(() =>
   batchAction.value !== null || deletingPostId.value !== null || unpublishingPostId.value !== null,
@@ -186,7 +197,7 @@ async function createDrafts() {
   batchAction.value = 'create'
   batchMessage.value = ''
   try {
-    const response = await fetch('/api/admin/posts/batch', {
+    const response = await adminFetch('/api/admin/posts/batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ drafts: titles.map(title => ({ title })) }),
@@ -213,8 +224,8 @@ async function createDrafts() {
 // 同一套提交流程处理批量发布、下架和删除，每次只提交符合条件的选中项。
 const batchActionDetails = {
   delete: { label: '删除', item: '草稿', consequence: '可以在回收站恢复。' },
-  publish: { label: '发布', item: '草稿', consequence: '发布后访客可以查看。' },
-  unpublish: { label: '下架', item: '已发布文章', consequence: '下架后文章将回到草稿。' },
+  publish: { label: '发布', item: '草稿', consequence: '私密草稿发布后仍然仅管理员可见，已有预约将取消。' },
+  unpublish: { label: '下架', item: '已发布文章', consequence: '下架后文章将回到草稿并取消预约。' },
 }
 
 async function applyBatchAction(action: BatchPostAction) {
@@ -226,12 +237,12 @@ async function applyBatchAction(action: BatchPostAction) {
     batchMessage.value = `一次最多${label} 100 篇文章。`
     return
   }
-  if (!window.confirm(`确定${label}选中的 ${ids.length} 篇${item}吗？${consequence}`)) return
+  if (!await confirmAction(`确定${label}选中的 ${ids.length} 篇${item}吗？${consequence}`)) return
 
   batchAction.value = action
   batchMessage.value = ''
   try {
-    const response = await fetch(`/api/admin/posts/batch-${action}`, {
+    const response = await adminFetch(`/api/admin/posts/batch-${action}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids }),
@@ -284,6 +295,75 @@ async function exportPosts(postId?: number | number[]) {
   }
 }
 
+const scheduled = ref<PostSummary>()
+const importer = ref<HTMLInputElement>()
+const localImages = ref<string[]>([])
+const publicIds = computed(() => selectedPosts.value
+  .filter(post => post.status === 'published' && !post.private).map(post => post.id))
+
+// 同一入口处理单篇和批量管理，提交后从数据库重新读取实际状态。
+async function manage(path: string, data: object, method: 'POST' | 'PUT') {
+  if (isChangingPosts.value) return
+  batchAction.value = 'manage'
+  try {
+    await send(path, data, method)
+    notice.success('文章状态已更新')
+    selectedPostIds.value = []
+    void refreshSite()
+  } catch (e) {
+    notice.error(String(e))
+  } finally {
+    await loadPosts()
+    batchAction.value = null
+  }
+}
+function pin(ids: number[], pinned: boolean) {
+  if (ids.length > 100) return notice.warning('一次最多处理 100 篇公开文章')
+  return manage('admin/pin', { ids, pinned }, 'POST')
+}
+async function visibility(post: PostSummary) {
+  const question = post.private
+    ? '确定解除私密？已发布的文章会立即对访客公开。'
+    : '确定转为私密？访客将立即失去访问权限，并取消这篇文章的预约和置顶。'
+  if (await confirmAction(question)) {
+    await manage(`admin/posts/${post.id}/visibility`,
+      { private: !post.private, expected_version: post.edit_version }, 'PUT')
+  }
+}
+function scheduleChanged() {
+  scheduled.value = undefined
+  void loadPosts()
+}
+function openSchedule(post: PostSummary) {
+  scheduled.value = post
+  window.scrollTo({ top: 0 })
+}
+
+// 全部文件解析成功后一次提交，沿用后端批量草稿的事务。
+async function importFiles() {
+  const input = importer.value
+  if (!input?.files?.length || isChangingPosts.value) return
+  const files = Array.from(input.files)
+  input.value = ''
+  if (files.length > 50) return notice.warning('每次最多导入 50 个文件')
+  batchAction.value = 'create'
+  localImages.value = []
+  batchMessage.value = ''
+  try {
+    const items = await Promise.all(files.map(readMarkdown))
+    await send('admin/posts/batch', { drafts: items.map(item => item.draft) }, 'POST')
+    localImages.value = items.flatMap(item => item.local)
+    statusFilter.value = 'draft'
+    titleQuery.value = tagFilter.value = ''
+    batchMessage.value = `已导入 ${items.length} 篇草稿。`
+    notice.success(batchMessage.value)
+    await loadPosts()
+  } catch (e) {
+    notice.error(String(e))
+  } finally {
+    batchAction.value = null
+  }
+}
 onMounted(loadPosts)
 </script>
 
@@ -299,6 +379,13 @@ onMounted(loadPosts)
       </RouterLink>
     </div>
 
+    <BackupJobs v-if="backup" />
+    <SchedulePanel v-if="scheduled" :key="scheduled.id" :post-id="scheduled.id" :version="scheduled.edit_version"
+      @close="scheduled = undefined" @changed="scheduleChanged" />
+    <details v-if="localImages.length" open>
+      <summary>以下本地图片需要重新上传并替换正文链接</summary>
+      <p v-for="item in localImages" :key="item">{{ item }}</p>
+    </details>
     <!-- 搜索和状态筛选都针对当前后台文章列表。 -->
     <div v-if="!isLoading && !errorMessage">
       <div class="editor-actions admin-post-controls">
@@ -313,6 +400,9 @@ onMounted(loadPosts)
           <option value="all">全部文章</option>
           <option value="draft">草稿</option>
           <option value="published">已发布</option>
+          <option value="private">私密文章</option>
+          <option value="scheduled">已预约</option>
+          <option value="pinned">已置顶</option>
           <option value="revision">有待发布修改</option>
         </select>
       </div>
@@ -328,6 +418,10 @@ onMounted(loadPosts)
         <span v-if="selectedPosts.length > 100">单次最多导出 100 篇</span>
         <template v-if="!backup">
           <RouterLink class="text-link" to="/admin/trash">草稿回收站</RouterLink>
+          <input ref="importer" hidden multiple type="file" accept=".md" @change="importFiles" />
+          <button :disabled="isChangingPosts" @click="importer?.click()">导入 Markdown</button>
+          <button :disabled="isChangingPosts || !publicIds.length" @click="pin(publicIds, true)">批量置顶（{{ publicIds.length }}）</button>
+          <button :disabled="isChangingPosts || !publicIds.length" @click="pin(publicIds, false)">批量取消置顶</button>
           <details>
             <summary>批量添加</summary>
             <form @submit.prevent="createDrafts">
@@ -356,9 +450,9 @@ onMounted(loadPosts)
     <p v-if="batchMessage" class="notice" role="status">{{ batchMessage }}</p>
 
     <!-- 仅在会话验证通过后显示文章。 -->
-    <p v-if="isLoading" class="notice" role="status">正在加载文章…</p>
+    <ElSkeleton v-if="isLoading" animated :rows="8" />
     <div v-else-if="errorMessage" class="notice">
-      <p role="status">{{ errorMessage }}</p>
+      <p role="status">{{ errorMessage }} <button @click="loadPosts">重试</button></p>
       <RouterLink class="write-link" to="/admin/login">管理员登录</RouterLink>
     </div>
     <p v-else-if="!visiblePosts.length" class="notice">
@@ -377,13 +471,22 @@ onMounted(loadPosts)
         <div>
           <RouterLink class="row-title" :to="`/admin/posts/${post.id}/edit`">{{ post.title }}</RouterLink>
           <span v-if="post.status === 'published' && post.has_revision" class="state">待发布修改</span>
+          <span v-if="post.private" class="state">私密</span>
+          <span v-if="post.pinned" class="state">置顶</span>
+          <small v-if="post.due_at">预约 {{ new Date(post.due_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}) }}（北京）</small>
           <small v-if="post.tags.length"> {{ post.tags.join(' · ') }} </small>
           <small v-if="post.updated_at">最后修改 <time :datetime="post.updated_at">{{ formatPostDate(post.updated_at) }}</time></small>
         </div>
         <div class="row-actions">
           <button type="button" :disabled="exporting" @click="exportPosts(post.id)">导出</button>
           <template v-if="!backup">
-            <RouterLink v-if="post.status === 'published'" :to="`/post/${post.id}`">查看文章</RouterLink>
+            <RouterLink v-if="post.status === 'published'" :to="(post.private ? '/admin/read/' : '/post/') + post.id">查看文章</RouterLink>
+            <button v-if="!post.private && post.status === 'published'" :disabled="isChangingPosts"
+              @click="pin([post.id], !post.pinned)">{{ post.pinned ? '取消置顶' : '置顶' }}</button>
+            <button :disabled="isChangingPosts" @click="visibility(post)">{{ post.private ? '解除私密' : '转为私密' }}</button>
+            <button v-if="!post.private" :disabled="isChangingPosts" @click="openSchedule(post)">
+              {{ post.due_at ? '管理预约' : '定时发布' }}
+            </button>
             <RouterLink :to="`/admin/posts/${post.id}/edit`">
               {{ post.status === 'draft' ? '编辑草稿' : '编辑文章' }}
             </RouterLink>
@@ -409,6 +512,7 @@ onMounted(loadPosts)
 </template>
 
 <style scoped>
+.row-actions { flex-wrap: wrap; max-width: 26rem; justify-content: end }
 /* 筛选和批量按钮靠左排列，空间不足时换到下一行。 */
 .admin-post-controls {
   flex-wrap: wrap;

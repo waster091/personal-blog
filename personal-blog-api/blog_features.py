@@ -2,6 +2,7 @@
 from typing import Annotated
 from uuid import UUID
 
+from editor import log_event
 from fastapi import APIRouter, Cookie, Depends, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 
@@ -16,6 +17,8 @@ class ImageRecord(BaseModel):
     url: ImageURL = Field(min_length=1)
     name: str = Field(min_length=1, max_length=255)
     hidden: bool = False
+    thumb_url: ImageURL = ""
+    display_url: ImageURL = ""
 
 
 class Profile(BaseModel):
@@ -54,7 +57,7 @@ class Reader(BaseModel):
 # 公开文章按发布时间倒序排列，旧文章的空时间排在最后。
 PUBLIC_POSTS = """
     SELECT id, title, tags, published_at FROM posts
-    WHERE status = 'published' AND deleted_at IS NULL
+    WHERE status = 'published' AND NOT private AND deleted_at IS NULL
 """
 LATEST = " ORDER BY published_at DESC NULLS LAST, id DESC"
 
@@ -74,9 +77,15 @@ def create_blog_router(connect_db, get_current_admin):
             result["articles"] = db.execute(
                 "SELECT count(*) AS total FROM (" + PUBLIC_POSTS + ") p"
             ).fetchone()["total"]
+            result["categories"] = db.execute("""
+                SELECT c.id,c.name FROM categories c WHERE EXISTS (
+                    SELECT 1 FROM posts p WHERE p.category_id=c.id AND p.status='published'
+                    AND NOT p.private AND p.deleted_at IS NULL
+                ) ORDER BY c.name
+            """).fetchall()
             result["tags"] = db.execute("""
                 SELECT tag, count(*) AS total FROM posts CROSS JOIN LATERAL unnest(tags) AS tag
-                WHERE status = 'published' AND deleted_at IS NULL
+                WHERE status = 'published' AND NOT private AND deleted_at IS NULL
                 GROUP BY tag ORDER BY total DESC, tag
             """).fetchall()
             return result
@@ -87,16 +96,18 @@ def create_blog_router(connect_db, get_current_admin):
             return db.execute("SELECT * FROM blog_site").fetchone()
 
     @admin.put("/profile", response_model=Profile)
-    def save_profile(profile: Profile):
+    def save_profile(profile: Profile, actor=Depends(get_current_admin)):
         with connect_db() as db:
+            log_event(db, actor["username"], "保存公开资料")
             return db.execute("""
                 UPDATE blog_site SET nickname = %(nickname)s, bio = %(bio)s,
                     avatar = %(avatar)s, github = %(github)s RETURNING *
             """, profile.model_dump()).fetchone()
 
     @admin.put("/settings", response_model=Settings)
-    def save_settings(settings: Settings):
+    def save_settings(settings: Settings, actor=Depends(get_current_admin)):
         with connect_db() as db:
+            log_event(db, actor["username"], "修改网站设置")
             return db.execute("""
                 UPDATE blog_site SET signature = %(signature)s, background = %(background)s,
                     show_banner = %(show_banner)s, show_profile = %(show_profile)s,
@@ -116,7 +127,7 @@ def create_blog_router(connect_db, get_current_admin):
                 WITH visible AS (
                     SELECT id, title, tags, published_at,
                            lag(id) OVER w AS newer, lead(id) OVER w AS older
-                    FROM posts WHERE status = 'published' AND deleted_at IS NULL
+                    FROM posts WHERE status = 'published' AND NOT private AND deleted_at IS NULL
                     WINDOW w AS (ORDER BY published_at DESC NULLS LAST, id DESC)
                 )
                 SELECT
@@ -154,7 +165,7 @@ def create_blog_router(connect_db, get_current_admin):
                 WITH first_read AS (
                     INSERT INTO blog_readers(day, post_id, reader)
                     SELECT (now() AT TIME ZONE 'Asia/Shanghai')::date, id, %s
-                    FROM posts WHERE id = %s AND status = 'published' AND deleted_at IS NULL
+                    FROM posts WHERE id = %s AND status = 'published' AND NOT private AND deleted_at IS NULL
                     ON CONFLICT DO NOTHING RETURNING day, post_id
                 )
                 INSERT INTO blog_reads(day, post_id, views)
@@ -167,10 +178,14 @@ def create_blog_router(connect_db, get_current_admin):
             return {"counted": bool(added)}
 
     @admin.get("/dashboard")
-    def dashboard():
+    def dashboard(days: int = 7):
+        if days not in (7, 30, 90):
+            raise HTTPException(422, "仅支持 7、30 或 90 天")
         with connect_db() as db:
             result = db.execute("""
                 SELECT count(*) AS articles, count(*) FILTER (WHERE status='draft') AS drafts,
+                       count(*) FILTER (WHERE private) AS private_count,
+                       (SELECT count(*) FROM post_schedule) AS scheduled,
                        (SELECT COALESCE(sum(views),0)::bigint FROM blog_reads) AS views
                 FROM posts WHERE deleted_at IS NULL
             """).fetchone()
@@ -178,11 +193,33 @@ def create_blog_router(connect_db, get_current_admin):
             result["trend"] = db.execute("""
                 WITH days AS (
                     SELECT (now() AT TIME ZONE 'Asia/Shanghai')::date - n AS day
-                    FROM generate_series(0, 13) AS n
+                    FROM generate_series(0, %s::int - 1) AS n
                 )
                 SELECT day, COALESCE(sum(views), 0)::bigint AS views
                 FROM days LEFT JOIN blog_reads USING(day) GROUP BY day ORDER BY day
+            """, (days,)).fetchall()
+            result["popular"] = db.execute("""
+                SELECT p.id,p.title,sum(r.views)::bigint AS views FROM blog_reads r
+                JOIN posts p ON p.id=r.post_id WHERE p.status='published' AND NOT p.private
+                AND p.deleted_at IS NULL AND r.day > (now() AT TIME ZONE 'Asia/Shanghai')::date - %s::int
+                GROUP BY p.id ORDER BY views DESC,p.id DESC LIMIT 10
+            """, (days,)).fetchall()
+            result["categories"] = db.execute("""
+                SELECT coalesce(c.name,'未分类') AS name,count(*) AS total FROM posts p
+                LEFT JOIN categories c ON c.id=p.category_id WHERE p.deleted_at IS NULL
+                GROUP BY c.id,c.name ORDER BY total DESC
             """).fetchall()
+            result["storage"] = db.execute("""
+                SELECT count(*) AS total,count(*)-count(bytes) AS unknown,
+                       coalesce(sum(bytes+derivative_bytes),0)::bigint AS bytes FROM blog_images
+            """).fetchone()
+            result["ai"] = db.execute("""
+                SELECT count(*) AS calls,count(*) FILTER (WHERE success) AS successes,
+                       sum(input_tokens) AS inputs,sum(output_tokens) AS outputs,
+                       count(*) FILTER (WHERE input_tokens IS NULL OR output_tokens IS NULL) AS unknown
+                FROM ai_calls WHERE created_at >=
+                    ((now() AT TIME ZONE 'Asia/Shanghai')::date - (%s::int-1))::timestamp AT TIME ZONE 'Asia/Shanghai'
+            """, (days,)).fetchone()
             return result
 
     # 标签计数以文章为单位，同一篇的公开版和修改稿只计一次。
@@ -197,11 +234,12 @@ def create_blog_router(connect_db, get_current_admin):
             """).fetchall()
 
     @admin.put("/tags")
-    def change_tag(change: TagChange):
+    def change_tag(change: TagChange, actor=Depends(get_current_admin)):
         target = change.target.strip()
         if target == change.source or any(c in target for c in ",，\r\n"):
             raise HTTPException(422, "请填写不同的单个标签")
         with connect_db() as db:
+            log_event(db, actor["username"], "修改标签")
             # 按编号锁住受影响文章，版本号随标签一起更新，防止旧编辑器回写。
             rows = db.execute("""
                 SELECT p.id, p.tags, r.tags AS revision FROM posts p
@@ -230,13 +268,17 @@ def create_blog_router(connect_db, get_current_admin):
     def images():
         with connect_db() as db:
             return db.execute("""
-                SELECT i.url, i.name, i.hidden, ARRAY(
+                SELECT i.url,i.name,i.hidden,i.bytes,i.thumb_url,i.display_url, ARRAY(
                     SELECT concat('#', id, ' ', title, CASE WHEN deleted_at IS NOT NULL
-                        THEN '（回收站）' WHEN status='draft' THEN '（草稿）' ELSE '（公开）' END)
+                        THEN '（回收站）' WHEN private THEN '（私密）' WHEN status='draft' THEN '（草稿）' ELSE '（公开）' END)
                     FROM posts WHERE cover=i.url OR strpos(body, i.url)>0
                     UNION ALL
                     SELECT concat('#', post_id, ' ', title, '（修改稿）')
                     FROM post_revisions WHERE cover=i.url OR strpos(body, i.url)>0
+                    UNION ALL SELECT concat('#',post_id,'（预约）') FROM post_schedule
+                    WHERE snapshot->>'cover'=i.url OR strpos(snapshot->>'body',i.url)>0
+                    UNION ALL SELECT DISTINCT concat('#',post_id,'（历史版本）') FROM post_history
+                    WHERE snapshot->>'cover'=i.url OR strpos(snapshot->>'body',i.url)>0
                     UNION ALL SELECT '头像' FROM blog_site WHERE avatar=i.url
                     UNION ALL SELECT '背景' FROM blog_site WHERE background=i.url
                 ) AS refs
@@ -244,8 +286,9 @@ def create_blog_router(connect_db, get_current_admin):
             """).fetchall()
 
     @admin.put("/images")
-    def set_visibility(image: ImageVisibility):
+    def set_visibility(image: ImageVisibility, actor=Depends(get_current_admin)):
         with connect_db() as db:
+            log_event(db, actor["username"], "修改图库可见性")
             row = db.execute("UPDATE blog_images SET hidden=%s WHERE url=%s RETURNING hidden",
                              (image.hidden, image.url)).fetchone()
             if not row:

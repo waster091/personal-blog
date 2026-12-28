@@ -7,6 +7,7 @@ type DraftText = {
   tags: string
   summary: string
   cover: string
+  category_id: number | null
   editVersion?: number
   requestId?: string
   requiresReview?: boolean
@@ -69,12 +70,14 @@ export function useLocalDraftRecovery(
             // 旧副本缺少摘要和封面时，沿用当前服务器上的内容。
             const summary = typeof copy.summary === 'string' ? copy.summary : current.summary
             const cover = typeof copy.cover === 'string' ? copy.cover : current.cover
+            const category_id = copy.category_id === null || typeof copy.category_id === 'number'
+              ? copy.category_id : current.category_id
             if (copy.title !== current.title || copy.body !== current.body || copy.tags !== current.tags ||
-                summary !== current.summary || cover !== current.cover || copy.requiresReview) {
+                category_id !== current.category_id || summary !== current.summary || cover !== current.cover || copy.requiresReview) {
               pendingRaw = raw
               // 继续使用当初编辑的版本与首次保存编号，刷新也能检测冲突和安全重试。
               pending.value = {
-                summary, cover,
+                summary, cover, category_id,
                 title: copy.title,
                 body: copy.body,
                 tags: copy.tags,

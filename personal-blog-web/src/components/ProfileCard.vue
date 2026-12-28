@@ -1,6 +1,6 @@
 <!-- 个人资料：在首页侧栏和关于我页面复用同一份公开信息。 -->
 <script setup lang="ts">
-import { site, siteError } from '../site'
+import { site, siteError, refreshSite } from '../site'
 </script>
 
 <template>
@@ -11,5 +11,5 @@ import { site, siteError } from '../site'
     <RouterLink to="/archive">{{ site.articles }} 篇文章 · {{ site.tags.length }} 个标签</RouterLink>
     <a v-if="site.github" :href="site.github" target="_blank" rel="noopener">GitHub</a>
   </section>
-  <p v-else role="status">{{ siteError || '加载中…' }}</p>
+  <p v-else role="status">{{ siteError || '加载中…' }} <button v-if="siteError" @click="refreshSite">重试</button></p>
 </template>

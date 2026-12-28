@@ -10,13 +10,15 @@ const message = ref('')
 const saving = ref(false)
 const field = profile ? 'avatar' : 'background'
 
-onMounted(async () => {
+async function load() {
+  message.value = ''
   try {
     form.value = await api<Site>('admin/site')
   } catch (error) {
     message.value = String(error)
   }
-})
+}
+onMounted(load)
 
 function setPicture(url: string) {
   if (form.value) form.value[field] = url
@@ -40,7 +42,7 @@ async function save() {
 <template>
   <section class="stack">
     <h1>{{ profile ? '个人资料' : '网站设置' }}</h1>
-    <p v-if="message" role="status">{{ message }}</p>
+    <p v-if="message" role="status">{{ message }} <button v-if="!form" @click="load">重试</button></p>
     <form v-if="form" class="paper panel" @submit.prevent="save">
       <fieldset :disabled="saving" class="stack settings">
         <div class="controls">

@@ -9,11 +9,12 @@ from zipfile import BadZipFile, ZipFile
 
 import psycopg
 from fastapi import HTTPException
+from psycopg.types.json import Jsonb
 from psycopg.conninfo import conninfo_to_dict
 from pydantic import BaseModel, Field
 
 from blog_features import ImageURL, ImageRecord, Site
-from main import BLOG_IMAGE_FILENAME, BLOG_IMAGE_LINK, MAX_IMAGE_SIZE, detect_image_extension
+from main import DraftRequest, BLOG_IMAGE_FILENAME, BLOG_IMAGE_LINK, MAX_IMAGE_SIZE, detect_image_extension
 
 
 METADATA_PATH = re.compile(r"post-([1-9]\d*)/metadata\.json")
@@ -32,6 +33,11 @@ class PostMetadata(BaseModel):
     revision_tags: list[str] | None
     summary: str = ""
     cover: ImageURL = ""
+    private: bool = False
+    pinned: bool = False
+    category_id: int | None = None
+    revision_category_id: int | None = None
+    edit_version: int = Field(default=1,ge=1)
     revision_summary: str | None = None
     revision_cover: ImageURL | None = None
 
@@ -71,7 +77,17 @@ def restore_backup(archive_path: Path, database_url: str, images_dir: Path) -> t
         # 旧版 ZIP 没有图库或资料，仍从正文收集图片。
         site = Site.model_validate(manifest["site"]) if "site" in manifest else None
         gallery = [ImageRecord.model_validate(item) for item in manifest.get("images", [])]
-        images.update(item.url.split("/")[-1] for item in gallery)
+        derivatives = set()
+        for item in gallery:
+            images.add(item.url.split("/")[-1])
+            derivatives.update(url.split("/")[-1] for url in (item.display_url,item.thumb_url) if url)
+        images.update(derivatives)
+        # 历史及预约可能引用已从当前文章移除的配图。
+        for record in manifest.get("history", []) + manifest.get("schedule", []):
+            data = DraftRequest.model_validate(record["snapshot"])
+            if data.cover:
+                images.add(data.cover.split("/")[-1])
+            images.update(m[2] for m in BLOG_IMAGE_LINK.finditer(data.body))
         if site:
             images.update(url.split("/")[-1] for url in (site.avatar, site.background) if url)
         posts = []
@@ -127,29 +143,59 @@ def restore_backup(archive_path: Path, database_url: str, images_dir: Path) -> t
                         github=%(github)s, background=%(background)s, signature=%(signature)s,
                         show_banner=%(show_banner)s, show_profile=%(show_profile)s, show_tags=%(show_tags)s
                 """, site.model_dump())
+            for category in manifest.get("categories", []):
+                connection.execute("INSERT INTO categories(id,name) OVERRIDING SYSTEM VALUE VALUES (%s,%s)",
+                                   (category["id"],category["name"]))
+            if manifest.get("categories"):
+                connection.execute("SELECT setval(pg_get_serial_sequence('categories','id'),max(id)) FROM categories")
             for item in gallery:
-                connection.execute("INSERT INTO blog_images(url,name,hidden) VALUES (%s,%s,%s)",
-                                   (item.url, item.name, item.hidden))
-            for filename in images:
-                connection.execute("INSERT INTO blog_images(url,name) VALUES (%s,%s) ON CONFLICT DO NOTHING",
-                                   (f"/api/images/{filename}", filename))
+                size = (images_dir/item.url.split("/")[-1]).stat().st_size
+                extra = sum((images_dir/url.split("/")[-1]).stat().st_size
+                            for url in (item.display_url,item.thumb_url) if url)
+                connection.execute("""
+                    INSERT INTO blog_images(url,name,hidden,bytes,display_url,thumb_url,derivative_bytes)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s)
+                """,(item.url,item.name,item.hidden,size,item.display_url,item.thumb_url,extra))
+            for filename in images - derivatives:
+                connection.execute("INSERT INTO blog_images(url,name,bytes) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
+                                   (f"/api/images/{filename}", filename, (images_dir / filename).stat().st_size))
 
             for post, body, revision in posts:
                 connection.execute(
                     """
-                    INSERT INTO posts (id, title, body, status, tags, published_at, updated_at, deleted_at, summary, cover)
-                    OVERRIDING SYSTEM VALUE VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO posts (id, title, body, status, tags, published_at, updated_at, deleted_at, summary, cover,
+                                       private,pinned,category_id,edit_version)
+                    OVERRIDING SYSTEM VALUE VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     """,
                     (post.id, post.title, body, post.status, post.tags, post.published_at, post.updated_at,
-                     post.deleted_at, post.summary, post.cover),
+                     post.deleted_at, post.summary, post.cover, post.private,post.pinned,post.category_id,post.edit_version),
                 )
                 if revision is not None:
                     connection.execute(
-                        "INSERT INTO post_revisions (post_id, title, body, tags, summary, cover) VALUES (%s, %s, %s, %s, %s, %s)",
+                        "INSERT INTO post_revisions (post_id, title, body, tags, summary, cover, category_id) VALUES (%s,%s,%s,%s,%s,%s,%s)",
                         (post.id, post.revision_title, revision, post.revision_tags,
-                         post.revision_summary or "", post.revision_cover or ""),
+                         post.revision_summary or "", post.revision_cover or "",post.revision_category_id),
                     )
 
+            for item in manifest.get("history", []):
+                connection.execute("""
+                    INSERT INTO post_history(post_id,created_at,kind,snapshot) VALUES (%s,%s,%s,%s)
+                """, (item["post_id"],item["created_at"],item["kind"],Jsonb(item["snapshot"])))
+            # 旧版备份没有历史记录，恢复完成时为当前可编辑版本补一条起始记录。
+            connection.execute("""
+                INSERT INTO post_history(post_id,kind,snapshot)
+                SELECT p.id,'恢复备份',jsonb_build_object(
+                    'title',coalesce(r.title,p.title),'body',coalesce(r.body,p.body),
+                    'tags',coalesce(r.tags,p.tags),'cover',coalesce(r.cover,p.cover),
+                    'summary',coalesce(r.summary,p.summary),
+                    'category_id',CASE WHEN r.post_id IS NULL THEN p.category_id ELSE r.category_id END)
+                FROM posts p LEFT JOIN post_revisions r ON r.post_id=p.id
+                WHERE NOT EXISTS (SELECT 1 FROM post_history h WHERE h.post_id=p.id)
+            """)
+            for item in manifest.get("schedule", []):
+                connection.execute("""
+                    INSERT INTO post_schedule(post_id,due_at,source_version,snapshot) VALUES (%s,%s,%s,%s)
+                """, (item["post_id"],item["due_at"],item["source_version"],Jsonb(item["snapshot"])))
             for item in manifest.get("reads", []):
                 connection.execute("INSERT INTO blog_reads(post_id,day,views) VALUES (%s,%s,%s)",
                                    (item["post_id"], item["day"], item["views"]))

@@ -6,6 +6,9 @@ export type EditableDraft = {
   tags: string[]
   summary: string
   cover: string
+  category_id: number | null
+  private: boolean
+  due_at: string | null
   updated_at: string | null
   status: 'draft' | 'published'
   edit_version: number

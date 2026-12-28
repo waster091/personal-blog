@@ -435,7 +435,7 @@ fieldset {
 .panel { padding: 20px; overflow-wrap: anywhere }
 .stack { display: grid; gap: 14px; align-content: start; min-width: 0 }
 .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap }
-:where(.panel, .controls, .reader-actions, .workspace, .assistant) :where(button, select, input:not([type]), input[type="search"], input[type="url"], textarea) {
+:where(.panel, .controls, .reader-actions, .workspace, .assistant, .toolbar) :where(button, select, input:not([type]), input[type="search"], input[type="url"], input[type="password"], input[type="datetime-local"], textarea) {
   background: var(--surface);
   color: inherit;
   border: 1px solid var(--border);
@@ -473,7 +473,7 @@ dialog::backdrop { background: rgb(32 41 55 / 28%) }
 .home-grid { display: grid; grid-template-columns: minmax(0, 1fr) 256px; gap: 24px }
 .post-cover img { width: 100%; height: 152px; object-fit: cover; border-radius: 6px }
 .list-mode article:has(.post-cover) { display: grid; grid-template-columns: minmax(0,1fr) 180px; column-gap: 18px }
-.list-mode .post-cover { grid-column: 2; grid-row: 1 / span 6; align-self: center }
+.list-mode .post-cover { grid-column: 2; grid-row: 1 / span 7; align-self: center }
 .list-mode .post-cover img { height: 120px }
 .post-grid .post-length { white-space: normal }
 

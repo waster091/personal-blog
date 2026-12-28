@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError
 from unittest.mock import patch
@@ -171,6 +172,103 @@ class BlogRegressionTests(unittest.TestCase):
                 self.assertEqual(self.admin.get(admin_path).json()["body"], f"![待发布图]({draft_img})")
                 self.assertEqual(self.admin.get(draft_img.replace("/api/images/", "/api/admin/images/")).content, PNG)
                 self.assertGreater(self.create_post()["id"], post["id"])
+
+    # 公开转私密后，旧链接、搜索、阅读记录、预约和原图须一起失效。
+    def test_private_article_and_image_access(self):
+        url = self.admin.post("/api/admin/images", content=PNG).json()["url"]
+        post = self.create_post(f"![专属图片]({url})")
+        path = f"/api/admin/posts/{post['id']}"
+        current = self.admin.post(path + "/publish").json()
+        self.assertEqual(self.visitor.get(url).status_code, 200)
+        version = current["edit_version"]
+        self.assertEqual(self.admin.put(path + "/schedule", json={
+            "expected_version": version, "due_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        }).status_code, 200)
+        self.assertEqual(self.admin.put(path + "/visibility", json={
+            "expected_version": version, "private": True,
+        }).status_code, 200)
+        self.assertIsNone(self.admin.get(path + "/schedule").json())
+        self.assertEqual(self.admin.get(f"/api/admin/read/{post['id']}").status_code, 200)
+        self.assertEqual(self.visitor.get(f"/api/admin/read/{post['id']}").status_code, 401)
+        for target in (url, url + "?original=true", f"/api/posts/{post['id']}", f"/api/posts/{post['id']}/links"):
+            self.assertEqual(self.visitor.get(target).status_code, 404)
+        self.assertEqual(self.visitor.get("/api/archive").json(), [])
+        self.assertEqual(self.visitor.get("/api/posts?page=1&q=测试").json()["total"], 0)
+        counted = self.visitor.post(f"/api/admin/reads/{post['id']}", json={"reader": str(uuid4())})
+        self.assertFalse(counted.json()["counted"])
+
+    # 直接在隔离测试库调前到期时间，验证休眠后首次读取就能发布正确的版本。
+    def test_schedule_preserves_later_edits(self):
+        post = self.create_post("已确认")
+        path = f"/api/admin/posts/{post['id']}"
+        due = datetime.now(timezone.utc) + timedelta(days=1)
+        self.assertEqual(self.admin.put(path + "/schedule", json={
+            "expected_version": post["edit_version"], "due_at": due.isoformat(),
+        }).status_code, 200)
+        edited = self.save(post, "后来写的内容").json()
+        self.assertEqual(self.admin.put(path + "/schedule", json={
+            "expected_version": edited["edit_version"], "replace_content": False,
+            "due_at": (due + timedelta(hours=1)).isoformat(),
+        }).status_code, 200)
+        with psycopg.connect(self.database) as db:
+            db.execute("UPDATE post_schedule SET due_at=now()-interval '1 minute'")
+        self.assertEqual(self.visitor.get(f"/api/posts/{post['id']}").json()["body"], "已确认")
+        current = self.admin.get(path).json()
+        self.assertTrue(current["has_revision"])
+        self.assertEqual(current["body"], "后来写的内容")
+        self.assertIsNone(current["due_at"])
+        self.assertEqual(self.save(edited, "过期请求").status_code, 409)
+
+    # 连续自动保存合并，恢复历史时仍保留本次输入。
+    def test_auto_history_and_recovery(self):
+        post = self.create_post()
+        path = f"/api/admin/posts/{post['id']}"
+        for body in ("第一次", "第二次"):
+            post = self.admin.put(path, json={
+                "title": post["title"], "body": body, "auto": True, "expected_version": post["edit_version"],
+            }).json()
+        records = self.admin.get(path + "/history").json()
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["snapshot"]["body"], "第二次")
+        recovered = self.admin.put(path, json={
+            "title": post["title"], "body": "尚未保存", "restore_id": records[-1]["id"],
+            "expected_version": post["edit_version"],
+        })
+        self.assertEqual(recovered.json()["body"], "原正文")
+        self.assertEqual(self.admin.get(path + "/history").json()[1]["snapshot"]["body"], "尚未保存")
+
+    # 用内存对象代替远端私有桶，验证失败不挤占成功备份的保留名额。
+    def test_backup_retention_after_failed_upload(self):
+        from main import connect_db
+        from operations import run_job, start_job
+
+        parts = {}
+        def fake_storage(path, data=None, method="GET"):
+            if path.startswith("bucket/"):
+                return b'{"public":false}'
+            if method == "DELETE":
+                for key in json.loads(data)["prefixes"]:
+                    parts.pop(key, None)
+                return b"[]"
+            key = path.split("blog-backups/")[1]
+            if method == "POST":
+                parts[key] = data
+            return parts[key]
+
+        def build(post_id, for_job):
+            return io.BytesIO(b"backup")
+
+        with patch("operations.storage", side_effect=fake_storage):
+            for _ in range(4):
+                run_job(connect_db, build, start_job(connect_db, "tester"))
+            self.assertEqual(len(parts), 3)
+            original = parts.copy()
+            with patch("operations.part", return_value=b"corrupt"), self.assertRaises(ValueError):
+                run_job(connect_db, build, start_job(connect_db, "tester"))
+            self.assertEqual(parts, original)
+            results = self.admin.get("/api/admin/backups").json()
+            self.assertEqual(results[0]["state"], "failed")
+            self.assertEqual(sum(row["state"] == "success" for row in results), 3)
 
     def test_deepseek_errors_guide_admin(self):
         with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-only", "DEEPSEEK_MODEL": "deepseek-flash"}):

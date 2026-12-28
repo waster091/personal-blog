@@ -1,5 +1,7 @@
 <!-- 文章详情：正文优先显示，推荐和阅读计数异步加载。 -->
 <script setup lang="ts">
+import ErrorPanel from '../components/ErrorPanel.vue'
+import { ElSkeleton } from 'element-plus/es/components/skeleton/index'
 import { nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import MarkdownContent from '../components/MarkdownContent.vue'
@@ -9,7 +11,10 @@ import { formatPostDate } from '../formatPostDate'
 type Link = { id: number; title: string }
 type Post = Link & { body: string; cover: string; tags: string[]; views: number; published_at: string | null }
 type Links = { previous: Link | null; next: Link | null; related: Link[] | null }
-const id = useRoute().params.id
+const route = useRoute()
+const privatePage = Boolean(route.meta.private)
+const id = route.params.id
+const errorCode = ref(0)
 const post = ref<Post>()
 const links = ref<Links>()
 const message = ref('正在加载文章…')
@@ -61,10 +66,16 @@ const observer = new ResizeObserver(track)
 onMounted(async () => {
   const options = { signal: controller.signal }
   try {
-    post.value = await api<Post>('posts/' + id, options)
+    if (!/^[1-9]\d*$/.test(String(id))) {
+      errorCode.value = 404
+      message.value = ''
+      return
+    }
+    post.value = await api<Post>((privatePage ? 'admin/read/' : 'posts/') + id, options)
+    if (privatePage) post.value.body = post.value.body.replaceAll('](/api/images/', '](/api/admin/images/')
     if (controller.signal.aborted) return
-    void countRead(post.value)
-    void api<Links>('posts/' + id + '/links', options).then(data => { links.value = data }).catch(() => {
+    if (!privatePage) void countRead(post.value)
+    if (!privatePage) void api<Links>('posts/' + id + '/links', options).then(data => { links.value = data }).catch(() => {
       feedback.value = '推荐暂时无法加载'
     })
     await nextTick()
@@ -72,6 +83,7 @@ onMounted(async () => {
     window.addEventListener('scroll', track, { passive: true, ...options })
     track()
   } catch (error) {
+    errorCode.value = (error as { status?: number }).status === 404 ? 404 : 500
     message.value = String(error)
   }
 })
@@ -85,14 +97,14 @@ onUnmounted(() => {
     <progress :value="progress" max="100" aria-label="阅读进度"></progress>
     <aside class="stack reader-actions">
       <RouterLink to="/">返回首页</RouterLink>
-      <button @click="share(true)">分享</button>
-      <button @click="share(false)">复制链接</button>
+      <button v-if="!privatePage" @click="share(true)">分享</button>
+      <button v-if="!privatePage" @click="share(false)">复制链接</button>
       <button @click="top">回到顶部</button>
       <small role="status">{{ feedback }}</small>
     </aside>
     <article ref="article" class="article-grid">
       <header class="paper panel stack">
-        <h1>{{ post.title }}</h1>
+        <h1>{{ privatePage ? '私密 · ' : '' }}{{ post.title }}</h1>
         <small>
           {{ post.published_at && formatPostDate(post.published_at) }} · {{ post.views }} 次阅读 ·
           约 {{ minutes(post.body.replace(/\s/g, '').length) }} 分钟
@@ -100,7 +112,7 @@ onUnmounted(() => {
         <div class="controls" v-if="post.tags.length">
           <RouterLink v-for="tag in post.tags" :key="tag" :to="{ path: '/', query: { tag } }">#{{ tag }}</RouterLink>
         </div>
-        <img v-if="post.cover" :src="post.cover" alt="" style="width:100%" />
+        <img v-if="post.cover" :src="privatePage ? post.cover.replace('/api/images/', '/api/admin/images/') : post.cover" alt="" style="width:100%" />
       </header>
       <MarkdownContent :source="post.body" show-contents />
       <footer v-if="links" class="paper panel stack">
@@ -111,5 +123,6 @@ onUnmounted(() => {
       </footer>
     </article>
   </div>
-  <p v-else class="container notice" role="status">{{ message }}</p>
+  <ErrorPanel v-else-if="errorCode" :code="errorCode" :message="message" />
+  <ElSkeleton v-else class="container" animated :rows="10" />
 </template>

@@ -111,4 +111,129 @@ ALTER TABLE blog_images ENABLE ROW LEVEL SECURITY;
 ALTER TABLE blog_reads ENABLE ROW LEVEL SECURITY;
 ALTER TABLE blog_readers ENABLE ROW LEVEL SECURITY;
 
+-- 分类只存一份名称。删除分类只解除文章关联。
+CREATE TABLE IF NOT EXISTS categories (
+    id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE CHECK (length(trim(name)) BETWEEN 1 AND 50)
+);
+ALTER TABLE posts
+    ADD COLUMN IF NOT EXISTS category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS private BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE post_revisions
+    ADD COLUMN IF NOT EXISTS category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL;
+
+-- 预约内容独立于正在编辑的版本。历史记录存当时的完整可编辑内容。
+CREATE TABLE IF NOT EXISTS post_schedule (
+    post_id INTEGER PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
+    due_at TIMESTAMPTZ NOT NULL,
+    snapshot JSONB NOT NULL,
+    source_version INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS schedule_due_idx ON post_schedule(due_at);
+CREATE TABLE IF NOT EXISTS post_history (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    kind TEXT NOT NULL,
+    snapshot JSONB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS history_post_idx ON post_history(post_id, id DESC);
+
+-- 管理操作和模型使用量仅记录必要元数据。
+CREATE TABLE IF NOT EXISTS blog_events (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS ai_calls (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    task TEXT NOT NULL,
+    success BOOLEAN NOT NULL,
+    input_tokens BIGINT,
+    output_tokens BIGINT
+);
+CREATE INDEX IF NOT EXISTS ai_calls_created_idx ON ai_calls(created_at);
+ALTER TABLE blog_images
+    ADD COLUMN IF NOT EXISTS upload_request UUID UNIQUE,
+    ADD COLUMN IF NOT EXISTS bytes BIGINT,
+    ADD COLUMN IF NOT EXISTS display_url TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS thumb_url TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS derivative_bytes BIGINT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS blog_backups (
+    id UUID PRIMARY KEY,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ,
+    state TEXT NOT NULL CHECK (state IN ('running','success','failed','expired')),
+    bytes BIGINT NOT NULL DEFAULT 0,
+    parts INTEGER NOT NULL DEFAULT 0,
+    digest TEXT,
+    message TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS backup_single_job ON blog_backups(state) WHERE state='running';
+
+-- Supabase 中仅由 FastAPI 所用的表所有者连接操作，关闭匿名直读。
+ALTER TABLE posts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE post_revisions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE admins ENABLE ROW LEVEL SECURITY;
+ALTER TABLE admin_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE categories ENABLE ROW LEVEL SECURITY;
+ALTER TABLE post_schedule ENABLE ROW LEVEL SECURITY;
+ALTER TABLE post_history ENABLE ROW LEVEL SECURITY;
+ALTER TABLE blog_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE blog_backups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ai_calls ENABLE ROW LEVEL SECURITY;
+
+-- 为升级前的文章建立第一份历史记录，不重复导入。
+INSERT INTO post_history(post_id, kind, snapshot)
+SELECT p.id, '初始版本', jsonb_build_object(
+    'title', coalesce(r.title,p.title), 'body', coalesce(r.body,p.body),
+    'tags', coalesce(r.tags,p.tags), 'summary', coalesce(r.summary,p.summary),
+    'cover', coalesce(r.cover,p.cover),
+    'category_id', CASE WHEN r.post_id IS NULL THEN p.category_id ELSE r.category_id END)
+FROM posts p LEFT JOIN post_revisions r ON p.id=r.post_id
+WHERE NOT EXISTS (SELECT 1 FROM post_history h WHERE h.post_id=p.id);
+
+-- 首次在数据库已到期后访问时兑现预约，锁住文章后再次确认预约有效。
+CREATE OR REPLACE FUNCTION publish_due_posts() RETURNS void
+LANGUAGE plpgsql SECURITY INVOKER AS $$
+DECLARE
+    item RECORD;
+    job post_schedule%ROWTYPE;
+    snapshot_data posts%ROWTYPE;
+BEGIN
+    FOR item IN
+        SELECT p.* FROM posts p JOIN post_schedule s ON s.post_id=p.id
+        WHERE s.due_at <= now() ORDER BY p.id FOR UPDATE OF p
+    LOOP
+        DELETE FROM post_schedule WHERE post_id=item.id AND due_at <= now() RETURNING * INTO job;
+        IF NOT FOUND OR item.private OR item.deleted_at IS NOT NULL THEN CONTINUE; END IF;
+        SELECT * INTO snapshot_data FROM jsonb_populate_record(NULL::posts, job.snapshot);
+        -- 预约后继续写的草稿变成待发布修改。已有文章保留新的修改稿。
+        IF item.status='draft' AND job.source_version <> item.edit_version THEN
+            INSERT INTO post_revisions(post_id,title,body,tags,summary,cover,category_id)
+            VALUES(item.id,item.title,item.body,item.tags,item.summary,item.cover,item.category_id)
+            ON CONFLICT (post_id) DO NOTHING;
+        ELSIF item.edit_version = job.source_version THEN
+            DELETE FROM post_revisions WHERE post_id=item.id;
+        END IF;
+        UPDATE posts SET
+            title=snapshot_data.title, body=snapshot_data.body, tags=snapshot_data.tags,
+            summary=snapshot_data.summary, cover=snapshot_data.cover,
+            category_id=(SELECT id FROM categories WHERE id=snapshot_data.category_id),
+            status='published', published_at=coalesce(item.published_at,job.due_at),
+            updated_at=now(), edit_version=edit_version+1
+        WHERE id=item.id;
+        INSERT INTO post_history(post_id, kind, snapshot) VALUES(item.id,'定时发布',job.snapshot);
+        DELETE FROM post_history WHERE id IN (
+            SELECT id FROM post_history WHERE post_id=item.id ORDER BY id DESC OFFSET 30
+        );
+        INSERT INTO blog_events(actor,action,detail) VALUES('系统','定时发布',item.id::text);
+    END LOOP;
+END;
+$$;
+REVOKE EXECUTE ON FUNCTION publish_due_posts() FROM PUBLIC;
 COMMIT;
